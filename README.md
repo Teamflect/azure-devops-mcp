@@ -129,6 +129,10 @@ Open GitHub Copilot Chat and try a prompt like `List ADO projects`. The first ti
 
 This server supports the MCP Streamable HTTP transport for remote hosting (for example, behind a reverse proxy or on a cloud platform).
 
+The same project and deployment can also expose Microsoft To Do at `/todo/mcp`, alongside Azure DevOps at `/mcp`. The Cloudflare OAuth broker uses one Entra app for both endpoints and automatically onboards MCP clients. Microsoft access and refresh tokens are saved in encrypted KV grants for each user connection. See [To Do endpoint setup](./docs/TODO-MCP.md).
+
+For per-user Microsoft sign-in, see [remote OAuth setup](./docs/REMOTE-OAUTH.md). The Worker broker uses a single Microsoft callback and requires no client-specific Entra registrations. The Node HTTP transport also retains direct-Entra/OBO support for existing integrations.
+
 Server-level PAT (single token for the server):
 
 ```sh

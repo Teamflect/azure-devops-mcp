@@ -1,0 +1,48 @@
+# Prepared configuration for the existing Worker; not deployed automatically.
+# Confirm devopsmcp.teamflect.com is available and teamflect.com is verified in Entra.
+# Configure ADO_CLIENT_SECRET with the existing Entra app's secret.
+# Add its Web redirect URI: https://devopsmcp.teamflect.com/oauth/callback
+# OAuth KV namespace has been provisioned; deployment is a separate step.
+name = "azure-devops-mcp"
+account_id = "7b8e4fc9a79c02b7544697130cb2791b"
+main = "dist/worker.js"
+compatibility_date = "2024-12-01"
+compatibility_flags = ["nodejs_compat", "global_fetch_strictly_public"]
+workers_dev = true
+
+[[routes]]
+pattern = "devopsmcp.teamflect.com"
+custom_domain = true
+
+[vars]
+ADO_ORG = "teamblee-devops"
+ADO_AUTH_TYPE = "oauth"
+ADO_TENANT_ID = "888a859c-c680-4344-ab07-24bd768bf73a"
+ADO_CLIENT_ID = "3d5dce72-c00f-40cc-b196-1851ea2b4cde"
+MCP_HTTP_PATH = "/mcp"
+MCP_PUBLIC_URL = "https://devopsmcp.teamflect.com/mcp"
+MCP_OAUTH_SCOPE = "devops.access"
+MCP_OAUTH_ISSUER = "https://devopsmcp.teamflect.com"
+
+TODO_MCP_PUBLIC_URL = "https://devopsmcp.teamflect.com/todo/mcp"
+TODO_MCP_OAUTH_SCOPE = "todo.access"
+
+[[kv_namespaces]]
+binding = "OAUTH_KV"
+id = "b56f1632d2d14490820e8e03ac2b6c0b"
+
+[observability]
+enabled = false
+head_sampling_rate = 1
+
+[observability.logs]
+enabled = true
+head_sampling_rate = 1
+persist = true
+# OAuth callback query strings contain codes; do not capture invocation URLs.
+invocation_logs = false
+
+[observability.traces]
+enabled = false
+persist = true
+head_sampling_rate = 1

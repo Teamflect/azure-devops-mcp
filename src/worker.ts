@@ -12,8 +12,11 @@ import { createPatAuthInfo, getPatTokenFromUrl, resolveAuthScheme, resolvePatTok
 import type { ConnectionProvider, McpRequestExtra, TokenProvider } from "./shared/mcp-context.js";
 import { StreamableHttpFetchTransport } from "./transport/streamable-http-fetch.js";
 import { createClientSecretTokenProvider } from "./shared/client-secret-auth.js";
+import { RemoteOAuth, type RemoteAuthorization } from "./shared/remote-oauth.js";
+import { createTodoEndpoint, type TodoEnv } from "./todo/endpoint.js";
+import type { OAuthBroker, BrokerEnv } from "./shared/oauth-broker.js";
 
-export interface Env {
+export interface Env extends TodoEnv, BrokerEnv {
   ADO_ORG: string;
   ADO_AUTH_TYPE?: string;
   ADO_MCP_AUTH_TOKEN?: string;
@@ -27,15 +30,26 @@ export interface Env {
   MCP_ALLOWED_ORIGINS?: string;
   MCP_ALLOWED_HOSTS?: string;
   MCP_ENABLE_DNS_REBINDING_PROTECTION?: string;
+  MCP_PUBLIC_URL?: string;
+  MCP_OAUTH_SCOPE?: string;
 }
 
-type WorkerState = {
+interface WorkerConnection {
+  server: McpServer;
   transport: StreamableHttpFetchTransport;
+}
+
+interface WorkerState {
+  connection?: WorkerConnection;
+  createConnection: () => Promise<WorkerConnection>;
+  oauth?: RemoteAuthorization;
   authenticationType: string;
   path: string;
-};
+}
 
-let cachedState: WorkerState | undefined;
+const cachedStates = new WeakMap<Env, WorkerState>();
+const todoEndpoints = new WeakMap<Env, ReturnType<typeof createTodoEndpoint>>();
+const oauthBrokers = new WeakMap<Env, Promise<OAuthBroker>>();
 
 function parseCsv(value: string | undefined): string[] {
   if (!value) return [];
@@ -45,11 +59,12 @@ function parseCsv(value: string | undefined): string[] {
     .filter(Boolean);
 }
 
-function getEnvValue(env: Env, key: keyof Env): string | undefined {
+function getEnvValue(env: Env, key: keyof Omit<Env, "OAUTH_KV">): string | undefined {
   return env[key];
 }
 
-async function initWorker(env: Env): Promise<WorkerState> {
+async function initWorker(env: Env, broker?: OAuthBroker): Promise<WorkerState> {
+  const cachedState = cachedStates.get(env);
   if (cachedState) {
     return cachedState;
   }
@@ -64,9 +79,25 @@ async function initWorker(env: Env): Promise<WorkerState> {
   const tenantId = getEnvValue(env, "ADO_TENANT_ID");
   const clientId = getEnvValue(env, "ADO_CLIENT_ID");
   const clientSecret = getEnvValue(env, "ADO_CLIENT_SECRET");
+  const path = getEnvValue(env, "MCP_HTTP_PATH") ?? "/mcp";
+  const oauth =
+    broker?.getResource(env.MCP_PUBLIC_URL) ??
+    (authenticationType === "oauth"
+      ? new RemoteOAuth({
+          tenantId,
+          clientId,
+          clientSecret,
+          resourceUrl: env.MCP_PUBLIC_URL,
+          scope: env.MCP_OAUTH_SCOPE,
+        })
+      : undefined);
+  if (oauth && oauth.resource.pathname !== path) {
+    throw new Error("MCP_PUBLIC_URL must include the same path as MCP_HTTP_PATH.");
+  }
   const clientSecretTokenProvider = authenticationType === "clientsecret" && tenantId && clientId && clientSecret ? createClientSecretTokenProvider(tenantId, clientId, clientSecret) : undefined;
 
   const tokenProvider: TokenProvider = async (extra?: McpRequestExtra) => {
+    if (oauth) return oauth.getDownstreamToken(extra?.authInfo);
     if (authenticationType === "envvar") {
       const token = resolvePatToken(extra?.authInfo?.token, getEnvValue(env, "ADO_MCP_AUTH_TOKEN"), getEnvValue(env, "ADO_PAT"));
       if (!token) {
@@ -94,65 +125,94 @@ async function initWorker(env: Env): Promise<WorkerState> {
     throw new Error("Missing authorization token.");
   };
 
-  const userAgentComposer = new UserAgentComposer(packageVersion);
-  const connectionProvider: ConnectionProvider = async (extra?: McpRequestExtra) => {
-    const accessToken = await tokenProvider(extra);
-    const authHandler = authScheme === "pat" ? getPersonalAccessTokenHandler(accessToken) : getBearerHandler(accessToken);
-    return new WebApi(`https://dev.azure.com/${orgName}`, authHandler, undefined, {
-      productName: "AzureDevOps.MCP",
-      productVersion: packageVersion,
-      userAgent: userAgentComposer.userAgent,
+  const createConnection = async (): Promise<WorkerConnection> => {
+    const userAgentComposer = new UserAgentComposer(packageVersion);
+    const connectionProvider: ConnectionProvider = async (extra?: McpRequestExtra) => {
+      const accessToken = await tokenProvider(extra);
+      const authHandler = authScheme === "pat" ? getPersonalAccessTokenHandler(accessToken) : getBearerHandler(accessToken);
+      return new WebApi(`https://dev.azure.com/${orgName}`, authHandler, undefined, {
+        productName: "AzureDevOps.MCP",
+        productVersion: packageVersion,
+        userAgent: userAgentComposer.userAgent,
+      });
+    };
+
+    const server = new McpServer({
+      name: "Azure DevOps MCP Server",
+      version: packageVersion,
+      icons: [
+        {
+          src: "https://cdn.vsassets.io/content/icons/favicon.ico",
+        },
+      ],
     });
+
+    server.server.oninitialized = () => {
+      userAgentComposer.appendMcpClientInfo(server.server.getClientVersion());
+    };
+
+    configureAllTools(server, tokenProvider, connectionProvider, () => userAgentComposer.userAgent, new Set(["work-items", "wiki"]), authScheme);
+
+    const transport = new StreamableHttpFetchTransport({
+      sessionIdGenerator: !oauth && getEnvValue(env, "MCP_STATEFUL") === "true" ? () => crypto.randomUUID() : undefined,
+      enableJsonResponse: !!oauth || getEnvValue(env, "MCP_ENABLE_JSON_RESPONSE") === "true",
+      allowedOrigins: parseCsv(getEnvValue(env, "MCP_ALLOWED_ORIGINS")),
+      allowedHosts: parseCsv(getEnvValue(env, "MCP_ALLOWED_HOSTS")),
+      enableDnsRebindingProtection: getEnvValue(env, "MCP_ENABLE_DNS_REBINDING_PROTECTION") === "true",
+    });
+
+    await server.connect(transport);
+    return { server, transport };
   };
 
-  const server = new McpServer({
-    name: "Azure DevOps MCP Server",
-    version: packageVersion,
-    icons: [
-      {
-        src: "https://cdn.vsassets.io/content/icons/favicon.ico",
-      },
-    ],
-  });
-
-  server.server.oninitialized = () => {
-    userAgentComposer.appendMcpClientInfo(server.server.getClientVersion());
-  };
-
-  configureAllTools(server, tokenProvider, connectionProvider, () => userAgentComposer.userAgent, new Set(["work-items", "wiki"]), authScheme);
-
-  const transport = new StreamableHttpFetchTransport({
-    sessionIdGenerator: getEnvValue(env, "MCP_STATEFUL") === "true" ? () => crypto.randomUUID() : undefined,
-    enableJsonResponse: getEnvValue(env, "MCP_ENABLE_JSON_RESPONSE") === "true",
-    allowedOrigins: parseCsv(getEnvValue(env, "MCP_ALLOWED_ORIGINS")),
-    allowedHosts: parseCsv(getEnvValue(env, "MCP_ALLOWED_HOSTS")),
-    enableDnsRebindingProtection: getEnvValue(env, "MCP_ENABLE_DNS_REBINDING_PROTECTION") === "true",
-  });
-
-  await server.connect(transport);
-
-  const path = getEnvValue(env, "MCP_HTTP_PATH") ?? "/mcp";
-
-  cachedState = { transport, authenticationType, path };
+  const state = { connection: oauth ? undefined : await createConnection(), createConnection, oauth, authenticationType, path };
+  cachedStates.set(env, state);
   logger.info("Cloudflare MCP worker initialized", {
     organization: orgName,
     auth: authenticationType,
     path,
   });
-  return cachedState;
+  return state;
 }
 
 export default {
-  async fetch(request: Request, env: Env): Promise<Response> {
-    const state = await initWorker(env);
+  async fetch(request: Request, env: Env, ctx?: Parameters<OAuthBroker["handle"]>[1]): Promise<Response> {
     const url = new URL(request.url);
+    let broker: OAuthBroker | undefined;
+    if (env.MCP_OAUTH_ISSUER) {
+      if (!oauthBrokers.has(env))
+        oauthBrokers.set(
+          env,
+          import("./shared/oauth-broker.js").then(({ OAuthBroker }) => new OAuthBroker(env))
+        );
+      broker = await oauthBrokers.get(env);
+      if (broker?.matches(url.pathname)) return broker.handle(request, ctx);
+    }
+    if (!todoEndpoints.has(env)) todoEndpoints.set(env, createTodoEndpoint(env, env.MCP_HTTP_PATH ?? "/mcp", broker?.getResource(env.TODO_MCP_PUBLIC_URL)));
+    const todo = todoEndpoints.get(env);
+    if (todo?.matches(url.pathname)) return todo.handle(request);
+    const state = await initWorker(env, broker);
+    const metadata = state.oauth?.metadata(url.pathname, request.method);
+    if (metadata) return metadata;
     if (url.pathname !== state.path) {
       return new Response("Not Found", { status: 404 });
     }
 
     try {
+      if (state.oauth) {
+        const result = await state.oauth.authenticate(request.headers.get("authorization"));
+        if (result.response) return result.response;
+        if (request.method !== "POST") return new Response("Method Not Allowed", { status: 405, headers: { Allow: "POST" } });
+        const { server, transport } = await state.createConnection();
+        try {
+          return await transport.handleRequest(request, result.authInfo);
+        } finally {
+          await server.close();
+        }
+      }
       const queryPat = getPatTokenFromUrl(url);
-      return await state.transport.handleRequest(request, queryPat ? createPatAuthInfo(queryPat) : undefined);
+      if (!state.connection) throw new Error("No HTTP transport is configured.");
+      return await state.connection.transport.handleRequest(request, queryPat ? createPatAuthInfo(queryPat) : undefined);
     } catch (error) {
       logger.error("HTTP transport error", error);
       return new Response("Internal Server Error", { status: 500 });
