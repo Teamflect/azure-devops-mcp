@@ -2,6 +2,16 @@
 
 The Cloudflare Worker handles OAuth for both Azure DevOps (`/mcp`) and Microsoft To Do (`/todo/mcp`). Use the existing **Teamflect DevOps MCP** Entra app for every MCP client. There is no separate Entra registration for Codex, ChatGPT, another MCP client, or each user.
 
+An optional [Canny endpoint](./CANNY-MCP.md) at `/canny/mcp` reuses this broker and the same Entra app for identity only. It requests `openid profile offline_access`, with no downstream Microsoft API scope. All Teamflect home-tenant work accounts can connect; external guest identities are denied. Canny calls use a server-held workspace API key. Canny grants retain only encrypted identity refresh credentials and the verified organization-membership decision; they have no downstream Microsoft access token. Their resource-bound scope defaults to `canny.access`.
+
+## Shared internal-account guardrail
+
+All three Worker endpoints use `ADO_TENANT_ID` as the OAuth tenant boundary. The deployed configuration pins it to Teamflect's Entra tenant, `888a859c-c680-4344-ab07-24bd768bf73a`. Microsoft sign-in and token exchange use that tenant's endpoints. Before creating a grant, the broker verifies the Microsoft signature, application audience, tenant-specific issuer, exact `tid`, user identity and browser nonce. Home-tenant identity-provider checks reject external guest identities and optional `acct` values that mark a guest. Email addresses and usernames do not grant access.
+
+The same policy applies on refresh for Azure DevOps, To Do and Canny. Refresh requests include `openid profile offline_access` plus the selected downstream API scope, and require a newly validated ID token for the same tenant and user. Only verified internal-account grants receive MCP access tokens accepted by the resource handlers. Existing access tokens issued before this guardrail lack the verification marker and receive `401 invalid_token`, allowing compatible clients to refresh the saved grant; a client may ask the user to sign in again. There is no bulk grant deletion or KV reset.
+
+Discovery and OAuth client registration remain public so MCP hosts can connect. Tool discovery and execution require an authorized employee connection. Direct-Entra/OBO mode also applies the same internal-account checks to its configured tenant; when using that mode, configure both endpoint applications for the Teamflect tenant.
+
 ## Entra settings
 
 On the existing single-tenant application:
@@ -48,9 +58,9 @@ The broker uses Cloudflare's maintained `@cloudflare/workers-oauth-provider` pac
 3. The browser redirects to Microsoft using the one existing Entra application.
 4. Microsoft returns to `/oauth/callback`. The Worker validates the browser-bound state, exchanges the code, validates the signed identity, and saves the Microsoft access and refresh tokens as encrypted grant properties in KV.
 5. The Worker redirects back to the MCP client's validated callback with a one-use code. The client exchanges that code with PKCE for an opaque MCP token, not a Microsoft token.
-6. MCP calls validate the token's exact resource, expiry and scope, then use only that connection's saved Microsoft access token for the selected API. Refreshing the MCP connection refreshes and rotates the saved Microsoft credentials. Revoked Microsoft grants require signing in again.
+6. MCP calls validate the token's exact resource, expiry, scope and internal-account verification, then use only that connection's saved Microsoft access token for the selected API. Refreshing the MCP connection revalidates the internal identity and rotates the saved Microsoft credentials. Revoked Microsoft grants require signing in again.
 
-The two endpoints issue separate resource-bound MCP grants. The same Entra app and Microsoft SSO serve both. Microsoft tokens and refresh tokens are never returned to the MCP client. Local MCP refresh tokens rotate; revocation invalidates the grant. Microsoft refresh tokens remain encrypted in grant storage and are excluded from access-token properties passed to tool handlers.
+Each endpoint issues a separate resource-bound MCP grant. The same Entra app and Microsoft SSO serve all three. Microsoft tokens and refresh tokens are never returned to the MCP client. Local MCP refresh tokens rotate; revocation invalidates the grant. Microsoft refresh tokens remain encrypted in grant storage and are excluded from access-token properties passed to tool handlers.
 
 Authorization UI and Microsoft state use browser-bound, expiring encrypted transactions from the provider. Invalid clients, callback changes, missing cookies, nonce mismatches and wrong-resource tokens are rejected. Cloudflare KV is eventually consistent, so simultaneous uses of one state handle are not globally atomic. PKCE, short lifetimes and browser binding apply in addition to storage checks.
 
@@ -83,5 +93,7 @@ Do not configure Codex or ChatGPT with that direct mode when you want automatic 
 ## Verification
 
 `npm run test:oauth` covers signed-token checks, automatic registration, consent, PKCE, browser-bound state, upstream identity validation, encrypted persistence across broker instances, refresh and revocation, per-user isolation and resource separation. Tests use synthetic Microsoft responses; live Entra consent, Conditional Access, real-host compatibility and production deployment must still be exercised. No live Microsoft tasks are modified by these tests.
+
+Live verification of the current Worker confirmed OAuth discovery and authentication challenges for all three endpoints, and a successful authenticated To Do read. Authenticated Canny reads remain unverified. An authenticated Azure DevOps wiki read reached the tool handler but failed with `[unenv] https.request is not implemented yet!`; the Worker HTTPS compatibility issue remains separate from the OAuth guardrail.
 
 References: [Cloudflare upstream sign-in](https://github.com/cloudflare/workers-oauth-provider/blob/main/docs/upstream-sign-in.md), [same-Worker authorization/resources](https://github.com/cloudflare/workers-oauth-provider/blob/main/docs/resource-servers.md#same-worker), [Microsoft authorization-code flow](https://learn.microsoft.com/en-us/entra/identity-platform/v2-oauth2-auth-code-flow), and [OpenAI MCP OAuth requirements](https://developers.openai.com/plugins/build/auth).

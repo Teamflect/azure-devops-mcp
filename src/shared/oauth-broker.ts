@@ -7,6 +7,7 @@ import { createRemoteJWKSet, jwtVerify } from "jose";
 import type { JWTVerifyGetKey, JWTPayload } from "jose";
 import type { AuthInfo } from "@modelcontextprotocol/sdk/server/auth/types.js";
 import { RemoteOAuth, type AuthResult, type RemoteAuthorization } from "./remote-oauth.js";
+import { isInternalEntraIdentity } from "./entra-identity.js";
 
 export interface BrokerEnv {
   MCP_OAUTH_ISSUER?: string;
@@ -19,25 +20,65 @@ export interface BrokerEnv {
   MCP_OAUTH_SCOPE?: string;
   TODO_MCP_PUBLIC_URL?: string;
   TODO_MCP_OAUTH_SCOPE?: string;
+  CANNY_MCP_PUBLIC_URL?: string;
+  CANNY_MCP_OAUTH_SCOPE?: string;
 }
 
 interface Resource {
   url: URL;
   scope: string;
-  upstreamScope: string;
+  upstreamScope?: string;
   label: string;
 }
 
 interface MicrosoftTokens {
   userId: string;
   resource: string;
-  accessToken: string;
+  accessToken?: string;
+  organizationMember?: boolean;
   refreshToken: string;
   expiresAt: number;
 }
 
 const escapeHtml = (value: string): string => value.replace(/[&<>"']/g, (char) => `&#${char.charCodeAt(0)};`);
 const noStore = { "Cache-Control": "no-store", "Referrer-Policy": "no-referrer" };
+
+type CallbackStage = "browser_state" | "microsoft_token" | "microsoft_identity" | "token_storage" | "client_callback";
+
+class CallbackFailure extends Error {
+  constructor(
+    readonly reference: string,
+    message: string,
+    readonly status = 400
+  ) {
+    super(message);
+  }
+}
+
+async function callbackStep<T>(stage: CallbackStage, operation: () => Promise<T>): Promise<T> {
+  try {
+    return await operation();
+  } catch (error) {
+    if (error instanceof CallbackFailure) throw error;
+    let reference: string = stage;
+    let message = "Connection could not be completed. Start connecting again from your application.";
+    if (stage === "browser_state" && error instanceof AuthorizationError) {
+      const states: Record<string, string> = {
+        "Missing state parameter": "state_missing",
+        "This authorization was not started in this browser; start again": "browser_cookie_missing",
+        "This authorization belongs to a different browser session; start again": "browser_cookie_mismatch",
+        "This authorization expired or was already used; start again": "state_expired_or_used",
+      };
+      reference = states[error.description] ?? "browser_state_invalid";
+    }
+    if (stage === "microsoft_token" && error instanceof OAuthError && error.options.internal?.category === "microsoft-token") {
+      reference = error.options.internal.reason;
+      message = "Microsoft rejected the sign-in token exchange. The server's Microsoft configuration may need attention.";
+    }
+    const expected = error instanceof AuthorizationError || error instanceof OAuthError || error instanceof CimdFetchError;
+    throw new CallbackFailure(reference, message, expected ? 400 : 503);
+  }
+}
 
 function consentPage(details: ConsentDescription, handle: string, resource: Resource): string {
   const publisher = details.clientDomain ? `Published by ${escapeHtml(details.clientDomain)}.` : "This application's name is supplied by the application.";
@@ -77,7 +118,7 @@ export class OAuthBroker {
       .digest("SHA-256", new TextEncoder().encode(`mcp-consent:${this.secret}`))
       .then((bytes) => Array.from(new Uint8Array(bytes), (byte) => byte.toString(16).padStart(2, "0")).join(""));
     this.resources = [];
-    const add = (url: string | undefined, scope: string, upstreamScope: string, label: string) => {
+    const add = (url: string | undefined, scope: string, upstreamScope: string | undefined, label: string) => {
       if (!url) return;
       // Reuse the strict endpoint/tenant/application configuration checks, not OBO.
       const checked = new RemoteOAuth({ tenantId: this.tenant, clientId: this.client, clientSecret: this.secret, resourceUrl: url, scope });
@@ -94,6 +135,13 @@ export class OAuthBroker {
     };
     add(env.MCP_PUBLIC_URL, env.MCP_OAUTH_SCOPE ?? "devops.access", "499b84ac-1321-427f-aa17-267ca6975798/.default", "read and update Azure DevOps work items and wiki pages");
     add(env.TODO_MCP_PUBLIC_URL, env.TODO_MCP_OAUTH_SCOPE ?? "todo.access", "https://graph.microsoft.com/Tasks.ReadWrite", "read and update your Microsoft To Do lists and tasks");
+    // Canny uses the server's workspace key; Microsoft is only the identity provider.
+    add(
+      env.CANNY_MCP_PUBLIC_URL,
+      env.CANNY_MCP_OAUTH_SCOPE ?? "canny.access",
+      undefined,
+      "access the shared Canny workspace as a Teamflect work account within the server's configured write permissions"
+    );
     if (!this.resources.length) throw new Error("Configure at least one MCP resource for the OAuth broker.");
     this.keySet = dependencies.keySet ?? createRemoteJWKSet(new URL(`https://login.microsoftonline.com/${this.tenant}/discovery/v2.0/keys`));
     this.fetchMicrosoft = dependencies.fetch ?? fetch;
@@ -130,6 +178,11 @@ export class OAuthBroker {
       }
       return await this.server.fetch(request, this.env, ctx);
     } catch (error) {
+      if (error instanceof CallbackFailure) {
+        // These references contain only fixed stage names and optional numeric AADSTS codes.
+        console.warn(JSON.stringify({ event: "oauth_callback_failed", reference: error.reference }));
+        return new Response(`${error.message}\nReference: ${error.reference}`, { status: error.status, headers: { ...noStore, "Content-Type": "text/plain; charset=utf-8" } });
+      }
       if (error instanceof AuthorizationError && error.redirectTo) return Response.redirect(error.redirectTo, 302);
       if (error instanceof AuthorizationError || error instanceof CimdFetchError || error instanceof OAuthError)
         return new Response("Connection could not be completed. Start connecting again from your application.", { status: 400, headers: noStore });
@@ -185,7 +238,7 @@ export class OAuthBroker {
       redirect_uri: this.callback,
       response_type: "code",
       response_mode: "query",
-      scope: `openid profile offline_access ${resource.upstreamScope}`,
+      scope: ["openid", "profile", "offline_access", resource.upstreamScope].filter(Boolean).join(" "),
       state: upstream.state,
       nonce,
       code_challenge: encoded,
@@ -198,7 +251,7 @@ export class OAuthBroker {
 
   private async finish(request: Request): Promise<Response> {
     const oauth = this.server.getOAuthApi(this.env);
-    const original = await oauth.finishUpstream<{ verifier: string; nonce: string }>(request);
+    const original = await callbackStep("browser_state", () => oauth.finishUpstream<{ verifier: string; nonce: string }>(request));
     const params = new URL(request.url).searchParams;
     if (params.has("error")) {
       original.headers.set("Location", authorizationErrorRedirect(original.request, "access_denied"));
@@ -206,16 +259,18 @@ export class OAuthBroker {
     }
     if (params.getAll("code").length !== 1 || !params.get("code")) throw new OAuthError("invalid_grant", { description: "Microsoft sign-in is required." });
     const resource = this.resource(original.request.resource);
-    const payload = await this.microsoft(
-      new URLSearchParams({
-        grant_type: "authorization_code",
-        code: params.get("code") ?? "",
-        redirect_uri: this.callback,
-        code_verifier: original.data.verifier,
-        scope: `openid profile offline_access ${resource.upstreamScope}`,
-      })
+    const payload = await callbackStep("microsoft_token", () =>
+      this.microsoft(
+        new URLSearchParams({
+          grant_type: "authorization_code",
+          code: params.get("code") ?? "",
+          redirect_uri: this.callback,
+          code_verifier: original.data.verifier,
+          scope: ["openid", "profile", "offline_access", resource.upstreamScope].filter(Boolean).join(" "),
+        })
+      )
     );
-    if (typeof payload.id_token !== "string") throw new OAuthError("invalid_grant", { description: "Microsoft sign-in is required." });
+    if (typeof payload.id_token !== "string") throw new CallbackFailure("microsoft_identity_missing", "Microsoft did not return the required sign-in identity. Start connecting again.");
     let identity: JWTPayload;
     try {
       ({ payload: identity } = await jwtVerify(payload.id_token, this.keySet, {
@@ -225,12 +280,18 @@ export class OAuthBroker {
         requiredClaims: ["exp", "iat", "sub", "tid", "oid", "nonce"],
       }));
     } catch {
-      throw new OAuthError("invalid_grant", { description: "Microsoft sign-in is required." });
+      throw new CallbackFailure("microsoft_identity", "Microsoft's sign-in identity could not be verified. Start connecting again.");
     }
     if (identity.tid !== this.tenant || typeof identity.oid !== "string" || !identity.oid || identity.nonce !== original.data.nonce)
-      throw new OAuthError("invalid_grant", { description: "Microsoft sign-in is required." });
-    const tokens = this.tokens(payload, encodeURIComponent(`${this.tenant}:${identity.oid}`), resource.url.href);
-    const { redirectTo } = await oauth.completeAuthorization({ request: original.request, userId: tokens.userId, metadata: {}, scope: original.request.scope, props: tokens });
+      throw new CallbackFailure("microsoft_identity", "Microsoft's sign-in identity could not be verified. Start connecting again.");
+    if (!isInternalEntraIdentity(identity, this.tenant)) {
+      original.headers.set("Location", authorizationErrorRedirect(original.request, "access_denied"));
+      return new Response(null, { status: 302, headers: original.headers });
+    }
+    const tokens = await callbackStep("token_storage", async () => this.tokens(payload, encodeURIComponent(`${this.tenant}:${identity.oid}`), resource, undefined, identity));
+    const { redirectTo } = await callbackStep("client_callback", () =>
+      oauth.completeAuthorization({ request: original.request, userId: tokens.userId, metadata: {}, scope: original.request.scope, props: tokens })
+    );
     original.headers.set("Location", redirectTo);
     original.headers.set("Referrer-Policy", "no-referrer");
     return new Response(null, { status: 302, headers: original.headers });
@@ -242,53 +303,100 @@ export class OAuthBroker {
     let response: Response;
     let payload: unknown;
     try {
-      response = await this.fetchMicrosoft(`https://login.microsoftonline.com/${this.tenant}/oauth2/v2.0/token`, {
+      // Workers' native fetch rejects a class instance as its receiver.
+      const fetchMicrosoft = this.fetchMicrosoft;
+      response = await fetchMicrosoft(`https://login.microsoftonline.com/${this.tenant}/oauth2/v2.0/token`, {
         method: "POST",
         headers: { "Content-Type": "application/x-www-form-urlencoded" },
         body: params.toString(),
-        redirect: "error",
+        redirect: "manual",
         signal: AbortSignal.timeout(15_000),
       });
+      if (response.status >= 300 && response.status < 400)
+        throw new OAuthError("temporarily_unavailable", {
+          description: "Microsoft returned an unexpected token endpoint redirect.",
+          internal: { category: "microsoft-token", reason: "microsoft_token_redirect" },
+        });
       payload = await response.json();
-    } catch {
+    } catch (error) {
+      if (error instanceof OAuthError) throw error;
       throw new OAuthError("temporarily_unavailable", { description: "Microsoft sign-in is temporarily unavailable." });
     }
     if (!payload || typeof payload !== "object") throw new OAuthError("temporarily_unavailable", { description: "Microsoft sign-in is temporarily unavailable." });
     if (!response.ok) {
+      const aadsts = Array.isArray((payload as Record<string, unknown>).error_codes)
+        ? ((payload as Record<string, unknown>).error_codes as unknown[]).find((code) => typeof code === "number" && Number.isSafeInteger(code) && code > 0 && code < 10_000_000_000)
+        : undefined;
+      const internal = { category: "microsoft-token", reason: aadsts ? `microsoft_token_AADSTS${aadsts}` : "microsoft_token_rejected" };
       if ("error" in payload && ["invalid_grant", "interaction_required", "consent_required"].includes(String(payload.error)))
-        throw new OAuthError("invalid_grant", { description: "Microsoft sign-in is required." });
-      throw new OAuthError("temporarily_unavailable", { description: "Microsoft sign-in is temporarily unavailable." });
+        throw new OAuthError("invalid_grant", { description: "Microsoft sign-in is required.", internal });
+      throw new OAuthError("temporarily_unavailable", { description: "Microsoft sign-in is temporarily unavailable.", internal });
     }
     return payload as Record<string, unknown>;
   }
 
-  private tokens(payload: Record<string, unknown>, userId: string, resource: string, refreshToken?: string): MicrosoftTokens {
+  private tokens(payload: Record<string, unknown>, userId: string, resource: Resource, refreshToken?: string, identity?: JWTPayload): MicrosoftTokens {
     if (
-      typeof payload.access_token !== "string" ||
-      !payload.access_token ||
-      typeof payload.token_type !== "string" ||
-      payload.token_type.toLowerCase() !== "bearer" ||
-      typeof payload.expires_in !== "number" ||
-      !Number.isFinite(payload.expires_in) ||
-      payload.expires_in < 120
+      resource.upstreamScope &&
+      (typeof payload.access_token !== "string" ||
+        !payload.access_token ||
+        typeof payload.token_type !== "string" ||
+        payload.token_type.toLowerCase() !== "bearer" ||
+        typeof payload.expires_in !== "number" ||
+        !Number.isFinite(payload.expires_in) ||
+        payload.expires_in < 120)
     )
       throw new OAuthError("invalid_grant", { description: "Microsoft sign-in is required." });
     const refresh = typeof payload.refresh_token === "string" && payload.refresh_token ? payload.refresh_token : refreshToken;
     if (!refresh) throw new OAuthError("invalid_grant", { description: "Microsoft sign-in is required." });
-    return { userId, resource, accessToken: payload.access_token, refreshToken: refresh, expiresAt: Math.floor(Date.now() / 1000) + payload.expires_in };
+    const expiresAt = resource.upstreamScope ? Math.floor(Date.now() / 1000) + (payload.expires_in as number) : identity?.exp;
+    if (!expiresAt || expiresAt <= Date.now() / 1000 + 120) throw new OAuthError("invalid_grant", { description: "Microsoft sign-in is required." });
+    if (!identity || !isInternalEntraIdentity(identity, this.tenant)) throw new OAuthError("invalid_grant", { description: "A Teamflect work account is required." });
+    return {
+      userId,
+      resource: resource.url.href,
+      ...(resource.upstreamScope ? { accessToken: payload.access_token as string } : {}),
+      organizationMember: true,
+      refreshToken: refresh,
+      expiresAt,
+    };
   }
 
   private async tokenExchange(options: TokenExchangeCallbackOptions<BrokerEnv>) {
     let props = options.props as MicrosoftTokens;
     if (props.resource !== options.resource || props.userId !== options.userId) throw new OAuthError("invalid_grant", { description: "Microsoft sign-in is required." });
-    if (options.grantType === "refresh_token" || props.expiresAt <= Date.now() / 1000 + 120) {
-      const resource = this.resource(options.resource);
-      const payload = await this.microsoft(new URLSearchParams({ grant_type: "refresh_token", refresh_token: props.refreshToken, scope: `offline_access ${resource.upstreamScope}` }));
-      props = this.tokens(payload, props.userId, props.resource, props.refreshToken);
+    const resource = this.resource(options.resource);
+    if (options.grantType === "refresh_token" || props.expiresAt <= Date.now() / 1000 + 120 || props.organizationMember !== true) {
+      const payload = await this.microsoft(
+        new URLSearchParams({
+          grant_type: "refresh_token",
+          refresh_token: props.refreshToken,
+          scope: ["openid", "profile", "offline_access", resource.upstreamScope].filter(Boolean).join(" "),
+        })
+      );
+      if (typeof payload.id_token !== "string") throw new OAuthError("invalid_grant", { description: "Microsoft sign-in is required." });
+      let identity: JWTPayload;
+      try {
+        ({ payload: identity } = await jwtVerify(payload.id_token, this.keySet, {
+          issuer: `https://login.microsoftonline.com/${this.tenant}/v2.0`,
+          audience: this.client,
+          algorithms: ["RS256"],
+          requiredClaims: ["exp", "iat", "sub", "tid", "oid"],
+        }));
+        if (identity.tid !== this.tenant || typeof identity.oid !== "string" || encodeURIComponent(`${this.tenant}:${identity.oid}`) !== props.userId) throw new Error("Identity changed.");
+      } catch {
+        throw new OAuthError("invalid_grant", { description: "Microsoft sign-in is required." });
+      }
+      props = this.tokens(payload, props.userId, resource, props.refreshToken, identity);
     }
     return {
       newProps: props,
-      accessTokenProps: { userId: props.userId, resource: props.resource, accessToken: props.accessToken },
+      accessTokenProps: {
+        userId: props.userId,
+        resource: props.resource,
+        ...(resource.upstreamScope ? { accessToken: props.accessToken } : {}),
+        organizationMember: props.organizationMember === true,
+      },
       accessTokenTTL: Math.min(3000, Math.floor(props.expiresAt - Date.now() / 1000 - 60)),
     };
   }
@@ -322,15 +430,29 @@ export class OAuthBroker {
         if (!match) return { response: challenge(401) };
         let verified;
         try {
-          verified = await this.server.validateToken<{ userId: string; resource: string; accessToken: string }>(resource.url.href, match[1], this.env);
+          verified = await this.server.validateToken<{ userId: string; resource: string; accessToken?: string; organizationMember?: boolean }>(resource.url.href, match[1], this.env);
         } catch {
           return { response: Response.json({ error: "temporarily_unavailable" }, { status: 503, headers: noStore }) };
         }
-        if (!verified || verified.audience !== resource.url.href || verified.expiresAt <= Date.now() / 1000 || verified.props.resource !== resource.url.href || !verified.props.accessToken)
+        if (
+          !verified ||
+          verified.audience !== resource.url.href ||
+          verified.expiresAt <= Date.now() / 1000 ||
+          verified.props.resource !== resource.url.href ||
+          verified.props.organizationMember !== true ||
+          (resource.upstreamScope && !verified.props.accessToken)
+        )
           return { response: challenge(401, "invalid_token") };
         if (!verified.scope.includes(resource.scope)) return { response: challenge(403, "insufficient_scope") };
-        const authInfo: AuthInfo = { token: match[1], clientId: verified.clientId, scopes: verified.scope, expiresAt: verified.expiresAt, extra: { subject: verified.userId } };
-        contexts.set(authInfo, verified.props.accessToken);
+        const objectId = decodeURIComponent(verified.userId).slice(this.tenant.length + 1);
+        const authInfo: AuthInfo = {
+          token: match[1],
+          clientId: verified.clientId,
+          scopes: verified.scope,
+          expiresAt: verified.expiresAt,
+          extra: { subject: verified.userId, objectId, organizationMember: true },
+        };
+        if (resource.upstreamScope && verified.props.accessToken) contexts.set(authInfo, verified.props.accessToken);
         return { authInfo };
       },
       getDownstreamToken: async (authInfo) => {

@@ -14,9 +14,10 @@ import { StreamableHttpFetchTransport } from "./transport/streamable-http-fetch.
 import { createClientSecretTokenProvider } from "./shared/client-secret-auth.js";
 import { RemoteOAuth, type RemoteAuthorization } from "./shared/remote-oauth.js";
 import { createTodoEndpoint, type TodoEnv } from "./todo/endpoint.js";
+import { createCannyEndpoint, type CannyEnv } from "./canny/endpoint.js";
 import type { OAuthBroker, BrokerEnv } from "./shared/oauth-broker.js";
 
-export interface Env extends TodoEnv, BrokerEnv {
+export interface Env extends TodoEnv, CannyEnv, BrokerEnv {
   ADO_ORG: string;
   ADO_AUTH_TYPE?: string;
   ADO_MCP_AUTH_TOKEN?: string;
@@ -49,6 +50,7 @@ interface WorkerState {
 
 const cachedStates = new WeakMap<Env, WorkerState>();
 const todoEndpoints = new WeakMap<Env, ReturnType<typeof createTodoEndpoint>>();
+const cannyEndpoints = new WeakMap<Env, ReturnType<typeof createCannyEndpoint>>();
 const oauthBrokers = new WeakMap<Env, Promise<OAuthBroker>>();
 
 function parseCsv(value: string | undefined): string[] {
@@ -191,6 +193,17 @@ export default {
     if (!todoEndpoints.has(env)) todoEndpoints.set(env, createTodoEndpoint(env, env.MCP_HTTP_PATH ?? "/mcp", broker?.getResource(env.TODO_MCP_PUBLIC_URL)));
     const todo = todoEndpoints.get(env);
     if (todo?.matches(url.pathname)) return todo.handle(request);
+    if (!cannyEndpoints.has(env))
+      cannyEndpoints.set(
+        env,
+        createCannyEndpoint(
+          env,
+          [env.MCP_HTTP_PATH ?? "/mcp", ...(env.TODO_MCP_PUBLIC_URL ? [new URL(env.TODO_MCP_PUBLIC_URL).pathname] : ["/todo/mcp"])],
+          broker?.getResource(env.CANNY_MCP_PUBLIC_URL)
+        )
+      );
+    const canny = cannyEndpoints.get(env);
+    if (canny?.matches(url.pathname)) return canny.handle(request);
     const state = await initWorker(env, broker);
     const metadata = state.oauth?.metadata(url.pathname, request.method);
     if (metadata) return metadata;

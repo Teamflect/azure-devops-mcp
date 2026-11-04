@@ -8,6 +8,20 @@ test("encodes opaque IDs and rejects path traversal IDs", () => {
   assert.throws(() => listPath(" "));
 });
 
+test("Graph redirects are rejected without forwarding the user's bearer token", async () => {
+  const requests = [];
+  const graph = new GraphClient(
+    async () => "user-token",
+    async (url, init) => {
+      requests.push(url);
+      assert.equal(init.redirect, "manual");
+      return new Response(null, { status: 302, headers: { Location: "https://attacker.example/tasks" } });
+    }
+  );
+  await assert.rejects(graph.request("GET", "/v1.0/me/todo/lists"), (error) => error instanceof GraphError && error.status === 302);
+  assert.deepEqual(requests, ["https://graph.microsoft.com/v1.0/me/todo/lists"]);
+});
+
 test("only follows continuation URLs for the same Graph collection", async () => {
   let tokenCalls = 0;
   const graph = new GraphClient(
@@ -35,9 +49,10 @@ test("preserves Graph paging tokens and returns continuation explicitly", async 
   const seen = [];
   const graph = new GraphClient(
     async () => "graph-token",
-    async (url, init) => {
+    async function (url, init) {
+      assert.equal(this, undefined, "Workers fetch must be called without a class receiver");
       seen.push(url);
-      assert.equal(init.redirect, "error");
+      assert.equal(init.redirect, "manual");
       assert.equal(init.headers.Authorization, "Bearer graph-token");
       return seen.length === 1 ? Response.json({ "value": [{ id: "one" }], "@odata.nextLink": next }) : Response.json({ value: [{ id: "two" }] });
     }
@@ -97,7 +112,7 @@ test("handles bodyless deletes and does not forward bearer tokens on redirects",
   const graph = new GraphClient(
     async () => "token",
     async (_url, init) => {
-      assert.equal(init.redirect, "error");
+      assert.equal(init.redirect, "manual");
       assert.equal(init.body, undefined);
       return new Response(null, { status: 204 });
     }

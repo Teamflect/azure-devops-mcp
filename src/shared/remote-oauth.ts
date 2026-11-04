@@ -4,6 +4,7 @@
 import { createRemoteJWKSet, jwtVerify } from "jose";
 import type { JWTVerifyGetKey } from "jose";
 import type { AuthInfo } from "@modelcontextprotocol/sdk/server/auth/types.js";
+import { isInternalEntraIdentity } from "./entra-identity.js";
 
 export interface RemoteOAuthOptions {
   tenantId?: string;
@@ -105,6 +106,7 @@ export class RemoteOAuth {
       if (payload.ver !== "2.0" || payload.tid !== this.tenantId || typeof payload.oid !== "string" || !payload.oid || typeof payload.azp !== "string" || !payload.azp) {
         return { response: this.challenge(401, "invalid_token") };
       }
+      if (!isInternalEntraIdentity(payload, this.tenantId)) return { response: this.challenge(403, "access_denied") };
       const scopes = typeof payload.scp === "string" ? payload.scp.split(" ").filter(Boolean) : [];
       if (!scopes.includes(this.scope)) return { response: this.challenge(403, "insufficient_scope") };
       const authInfo: AuthInfo = {
@@ -139,7 +141,8 @@ export class RemoteOAuth {
   }
 
   private async exchangeToken(assertion: string): Promise<string> {
-    const response = await this.fetchToken(`https://login.microsoftonline.com/${this.tenantId}/oauth2/v2.0/token`, {
+    const fetchToken = this.fetchToken;
+    const response = await fetchToken(`https://login.microsoftonline.com/${this.tenantId}/oauth2/v2.0/token`, {
       method: "POST",
       headers: { "Content-Type": "application/x-www-form-urlencoded" },
       body: new URLSearchParams({
@@ -151,7 +154,9 @@ export class RemoteOAuth {
         scope: this.downstream === "graph" ? "https://graph.microsoft.com/.default" : "499b84ac-1321-427f-aa17-267ca6975798/.default",
       }).toString(),
       signal: AbortSignal.timeout(15_000),
+      redirect: "manual",
     });
+    if (response.status >= 300 && response.status < 400) throw new Error("Microsoft returned an unexpected token endpoint redirect.");
     const payload: unknown = await response.json();
     if (!response.ok || !payload || typeof payload !== "object" || !("access_token" in payload) || typeof payload.access_token !== "string" || !payload.access_token) {
       const api = this.downstream === "graph" ? "Microsoft Graph" : "Azure DevOps";

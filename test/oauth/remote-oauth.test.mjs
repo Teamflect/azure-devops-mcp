@@ -83,6 +83,18 @@ test("accepts a correctly signed delegated MCP token", async () => {
   assert.deepEqual(authInfo.extra, { tenantId, subject: "user-a" });
 });
 
+test("direct Entra mode applies the same employee policy to Azure DevOps and Graph", async () => {
+  for (const downstream of ["azure-devops", "graph"]) {
+    const oauth = new RemoteOAuth({ ...options, downstream }, { keySet });
+    for (const override of [{ idp: "live.com" }, { idp: "https://sts.windows.net/44444444-4444-4444-8444-444444444444/" }, { acct: 1 }, { acct: "1" }, { idp: null }]) {
+      const response = (await oauth.authenticate(`Bearer ${await sign({ email: "employee@teamflect.com", preferred_username: "employee@teamflect.com", ...override })}`)).response;
+      assert.equal(response.status, 403);
+      assert.match(response.headers.get("www-authenticate"), /access_denied/);
+    }
+    for (const claims of [{}, { idp: issuer }, { idp: `https://sts.windows.net/${tenantId}/`, acct: 0 }]) assert.ok((await oauth.authenticate(`Bearer ${await sign(claims)}`)).authInfo);
+  }
+});
+
 for (const [name, claims] of [
   ["wrong audience (including Azure DevOps tokens)", { aud: "499b84ac-1321-427f-aa17-267ca6975798" }],
   ["wrong issuer", { iss: "https://attacker.example.com" }],
@@ -120,7 +132,9 @@ test("exchanges separate per-user tokens and shares only within the verified req
   const assertions = [];
   const oauth = new RemoteOAuth(options, {
     keySet,
-    fetch: async (url, init) => {
+    fetch: async function (url, init) {
+      assert.equal(this, undefined, "Workers fetch must be called without a class receiver");
+      assert.equal(init.redirect, "manual");
       assert.equal(url, `https://login.microsoftonline.com/${tenantId}/oauth2/v2.0/token`);
       const body = new URLSearchParams(init.body);
       assert.equal(body.get("requested_token_use"), "on_behalf_of");
@@ -151,6 +165,21 @@ test("token exchange failures never reveal upstream secrets or return the MCP to
     assert.doesNotMatch(error.message, /secret-from-upstream/);
     return true;
   });
+});
+
+test("delegated token exchange rejects redirects without following them", async () => {
+  let calls = 0;
+  const oauth = new RemoteOAuth(options, {
+    keySet,
+    fetch: async (_url, init) => {
+      calls++;
+      assert.equal(init.redirect, "manual");
+      return new Response(null, { status: 302, headers: { Location: "https://attacker.example/token" } });
+    },
+  });
+  const { authInfo } = await oauth.authenticate(`Bearer ${await sign()}`);
+  await assert.rejects(oauth.getDownstreamToken(authInfo), /unexpected token endpoint redirect/);
+  assert.equal(calls, 1);
 });
 
 const restoreNetwork = installNetworkMock(jwks);

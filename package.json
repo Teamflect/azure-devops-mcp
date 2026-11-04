@@ -36,7 +36,8 @@
     "format-check": "prettier --check .",
     "clean": "shx rm -rf dist",
     "test": "npm run test:oauth && jest",
-    "test:oauth": "npm run build && node --import ./test/oauth/worker-runtime.mjs --test test/oauth/*.test.mjs test/todo/*.test.mjs",
+    "test:oauth": "npm run build && node --import ./test/oauth/worker-runtime.mjs --test test/oauth/*.test.mjs test/todo/*.test.mjs test/canny/*.test.mjs",
+    "test:canny": "npm run build && node --import ./test/oauth/worker-runtime.mjs --test test/canny/*.test.mjs",
     "test:todo": "npm run build && node --test test/todo/*.test.mjs"
   },
   "dependencies": {
@@ -74,7 +75,7 @@
   },
   "lint-staged": {
     "**/*.(js|ts|jsx|tsx|json|css|md)": [
-      "npm run format"
+      "prettier --write"
     ]
   }
 }

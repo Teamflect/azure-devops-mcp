@@ -51,7 +51,8 @@ export class GraphClient {
     const url = new URL(path, graphOrigin);
     this.validateUrl(url);
     const token = await this.getToken();
-    const response = await this.fetchGraph(url.href, {
+    const fetchGraph = this.fetchGraph;
+    const response = await fetchGraph(url.href, {
       method,
       headers: {
         Authorization: `Bearer ${token}`,
@@ -59,7 +60,7 @@ export class GraphClient {
         ...(body !== undefined ? { "Content-Type": "application/json" } : {}),
       },
       body: body === undefined ? undefined : JSON.stringify(body),
-      redirect: "error",
+      redirect: "manual",
       signal: AbortSignal.timeout(20_000),
     });
     if (!response.ok) {

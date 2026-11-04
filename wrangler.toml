@@ -9,6 +9,7 @@ main = "dist/worker.js"
 compatibility_date = "2024-12-01"
 compatibility_flags = ["nodejs_compat", "global_fetch_strictly_public"]
 workers_dev = true
+preview_urls = true
 
 [[routes]]
 pattern = "devopsmcp.teamflect.com"
@@ -17,6 +18,7 @@ custom_domain = true
 [vars]
 ADO_ORG = "teamblee-devops"
 ADO_AUTH_TYPE = "oauth"
+# Shared OAuth tenant guardrail for Azure DevOps, To Do and Canny.
 ADO_TENANT_ID = "888a859c-c680-4344-ab07-24bd768bf73a"
 ADO_CLIENT_ID = "3d5dce72-c00f-40cc-b196-1851ea2b4cde"
 MCP_HTTP_PATH = "/mcp"
@@ -26,6 +28,12 @@ MCP_OAUTH_ISSUER = "https://devopsmcp.teamflect.com"
 
 TODO_MCP_PUBLIC_URL = "https://devopsmcp.teamflect.com/todo/mcp"
 TODO_MCP_OAUTH_SCOPE = "todo.access"
+
+# Canny workspace key is stored in the CANNY_API_KEY Worker secret.
+# All home-tenant Teamflect work accounts can connect; external guest identities are denied.
+CANNY_MCP_PUBLIC_URL = "https://devopsmcp.teamflect.com/canny/mcp"
+CANNY_MCP_OAUTH_SCOPE = "canny.access"
+CANNY_MCP_ENABLE_WRITES = "false"
 
 [[kv_namespaces]]
 binding = "OAUTH_KV"
