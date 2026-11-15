@@ -71,7 +71,9 @@ export function createHandler(env: Env, dependencies: { oauth?: RemoteAuthorizat
             headers: { Allow: "POST, OPTIONS" },
           })
         );
-      const graph = new GraphClient(() => oauth.getDownstreamToken(authorization.authInfo), dependencies.fetchGraph);
+      // Broker auth exposes objectId; direct Entra auth stores the verified oid as subject.
+      const userId = authorization.authInfo.extra?.objectId ?? authorization.authInfo.extra?.subject;
+      const graph = new GraphClient(() => oauth.getDownstreamToken(authorization.authInfo), dependencies.fetchGraph, typeof userId === "string" ? userId : undefined);
       const server = createTodoServer(graph);
       const transport = new WebStandardStreamableHTTPServerTransport({
         sessionIdGenerator: undefined,

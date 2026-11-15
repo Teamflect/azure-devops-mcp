@@ -130,9 +130,17 @@ export function createTodoServer(graph: GraphClient): McpServer {
     destructive: true,
   });
 
-  register("todo_list_tasks", "List tasks in the specified list. Follow nextCursor for more tasks.", { listId: id, ...page }, (args) => graph.page(`${listPath(args.listId)}/tasks`, args), {
-    read: true,
-  });
+  register(
+    "todo_list_tasks",
+    "List tasks in the specified list. Optionally exclude completed tasks. Follow nextCursor for more tasks.",
+    {
+      listId: id,
+      ...page,
+      includeCompleted: z.boolean().default(true).describe("Set false to return only incomplete tasks. Ignored with cursor, which preserves the original filter."),
+    },
+    ({ listId, includeCompleted, ...paging }) => graph.page(`${listPath(listId)}/tasks`, { ...paging, ...(includeCompleted ? {} : { filter: "status ne 'completed'" }) }),
+    { read: true }
+  );
   register(
     "todo_get_task",
     "Read one task, including its notes, due date, importance and reminder settings.",

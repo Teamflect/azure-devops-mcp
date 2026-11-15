@@ -23,6 +23,8 @@ Tasks support notes, importance, status, due dates and reminders. Dates use expl
 
 Collections include `nextCursor` when more pages exist. Pass it unchanged to the same tool with the same list ID. No Planner, My Day, recurrence editing, attachment or aggregate cross-list search tools are exposed in this version.
 
+`todo_list_tasks` includes completed tasks by default. Set `includeCompleted: false` on the first request to ask Graph for only incomplete tasks. When continuing with `cursor`, its original page size and filter are preserved; other paging options are ignored. Continuation validation accepts equivalent percent-encoded and OData key paths, including `/users/{id}` for the authenticated user's verified Entra object ID, while requiring the same list, task and collection. The original continuation URL is sent unchanged, as required by [Microsoft Graph paging guidance](https://learn.microsoft.com/en-us/graph/paging).
+
 ## Entra registration
 
 For the deployed Cloudflare flow, use **one existing Entra app** for both endpoints and all MCP clients. Add the single Web callback `https://devopsmcp.teamflect.com/oauth/callback`, retain delegated Graph `Tasks.ReadWrite` and Azure DevOps `user_impersonation`, and use the [OAuth broker setup](./REMOTE-OAUTH.md). The Worker saves Microsoft tokens in encrypted KV grants and handles MCP client registration automatically. No client-specific Entra applications or exposed MCP API scopes are needed for this flow.

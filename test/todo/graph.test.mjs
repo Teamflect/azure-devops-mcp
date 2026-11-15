@@ -66,6 +66,79 @@ test("preserves Graph paging tokens and returns continuation explicitly", async 
   assert.equal(new URL(seen[0]).searchParams.get("$top"), "20");
 });
 
+test("accepts equivalent encoded and OData collection paths for the authenticated user", async () => {
+  const listId = "list/a+b='c";
+  const taskId = "task/a+b=";
+  const escapedList = encodeURIComponent(listId.replace(/'/g, "''"));
+  for (const [path, nextPath] of [
+    ["/v1.0/me/todo/lists", "/v1.0/users/user-a/todo/lists"],
+    ["/v1.0/me/todo/lists", "/v1.0/users('user-a')/todo/lists"],
+    [`${listPath(listId)}/tasks`, `/v1.0/me/todo/lists/${encodeURIComponent(listId).replace(/%2F/g, "%2f")}/tasks`],
+    [`${listPath(listId)}/tasks`, `/v1.0/users/user-a/todo/lists/${encodeURIComponent(listId)}/tasks`],
+    [`${listPath(listId)}/tasks`, `/v1.0/users('user-a')/todo/lists('${escapedList}')/tasks`],
+    [`${taskPath(listId, taskId)}/checklistItems`, `/v1.0/users('user-a')/todo/lists('${escapedList}')/tasks('${encodeURIComponent(taskId)}')/checklistItems`],
+  ]) {
+    const next = `https://graph.microsoft.com${nextPath}?$skiptoken=A%2BB%3D&$top=1`;
+    const seen = [];
+    const graph = new GraphClient(
+      async () => "token",
+      async (url) => {
+        seen.push(url);
+        return seen.length === 1 ? Response.json({ "value": [{ id: "one" }], "@odata.nextLink": next }) : Response.json({ value: [{ id: "two" }] });
+      },
+      "user-a"
+    );
+    assert.deepEqual(await graph.page(path, { top: 1 }), { items: [{ id: "one" }], nextCursor: next });
+    assert.deepEqual(await graph.page(path, { cursor: next }), { items: [{ id: "two" }] });
+    assert.equal(seen[1], next, "send the original Graph link without rewriting its path or query");
+  }
+});
+
+test("rejects cross-user, cross-list, cross-task and malformed continuation paths", async () => {
+  const path = `${taskPath("list", "task")}/checklistItems`;
+  const paths = [
+    "/v1.0/users/other/todo/lists/list/tasks/task/checklistItems",
+    "/v1.0/users('other')/todo/lists('list')/tasks('task')/checklistItems",
+    "/v1.0/users('user-a')/todo/lists('other')/tasks('task')/checklistItems",
+    "/v1.0/users('user-a')/todo/lists('list')/tasks('other')/checklistItems",
+    "/v1.0/users('user-a')/todo/lists('list')/tasks",
+    "/v1.0/users('user-a')/messages",
+    "/v1.0/users('user-a')/todo/lists('list')/tasks('task')/checklistItems/extra",
+    "/v1.0/me/todo/lists/%ZZ/tasks/task/checklistItems",
+    "/v1.0/users('user-a')/todo/lists('list'bad')/tasks('task')/checklistItems",
+    "/v1.0/me/todo/lists/list%2Ftasks%2Ftask/checklistItems",
+    "/v1.0/me/todo/lists/list/tasks/task/checklistItems/",
+  ];
+  for (const nextPath of paths) {
+    const cursor = `https://graph.microsoft.com${nextPath}?$skiptoken=token`;
+    let calls = 0;
+    const graph = new GraphClient(
+      async () => "token",
+      async () => {
+        calls++;
+        return Response.json({ "value": [], "@odata.nextLink": cursor });
+      },
+      "user-a"
+    );
+    await assert.rejects(graph.page(path, { cursor }), /same Microsoft Graph/);
+    assert.equal(calls, 0, nextPath);
+    await assert.rejects(graph.page(path), /same Microsoft Graph/);
+    assert.equal(calls, 1, nextPath);
+  }
+});
+
+test("explicit-user continuation paths require a verified user ID", async () => {
+  const graph = new GraphClient(
+    async () => {
+      throw new Error("must reject before acquiring a token");
+    },
+    async () => {
+      throw new Error("must not fetch");
+    }
+  );
+  await assert.rejects(graph.page("/v1.0/me/todo/lists", { cursor: "https://graph.microsoft.com/v1.0/users/user-a/todo/lists?$skip=1" }), /same Microsoft Graph/);
+});
+
 test("rejects an unsafe nextLink from a server response", async () => {
   const graph = new GraphClient(
     async () => "token",

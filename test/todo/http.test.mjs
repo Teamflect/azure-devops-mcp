@@ -7,6 +7,7 @@ import { exportJWK, generateKeyPair, SignJWT } from "jose";
 import worker from "../../dist/worker.js";
 import { installNetworkMock } from "./network.mjs";
 import { createTodoEndpoint } from "../../dist/todo/endpoint.js";
+import { createHandler } from "../../dist/todo/handler.js";
 
 const tenant = "11111111-1111-4111-8111-111111111111";
 const client = "22222222-2222-4222-8222-222222222222";
@@ -172,6 +173,44 @@ test("Worker: browser origin checks and authenticated challenge exposure", async
   const challenge = await worker.fetch(req, env);
   assert.equal(challenge.status, 401);
   assert.match(challenge.headers.get("access-control-expose-headers"), /WWW-Authenticate/);
+});
+
+test("HTTP paging binds Graph user aliases to both direct-Entra and broker identities", async () => {
+  for (const extra of [{ subject: "user-a" }, { subject: `${tenant}%3Auser-a`, objectId: "user-a" }]) {
+    const next = "https://graph.microsoft.com/v1.0/users('user-a')/todo/lists('list%2B%3D')/tasks?$skiptoken=A%2BB%3D&$top=1";
+    const seen = [];
+    const handler = createHandler(
+      {},
+      {
+        oauth: {
+          resource: new URL(env.TODO_MCP_PUBLIC_URL),
+          metadata: () => undefined,
+          authenticate: async () => ({ authInfo: { token: "mcp-token", clientId: client, scopes: [], extra } }),
+          getDownstreamToken: async () => "graph-token",
+        },
+        fetchGraph: async (url, init) => {
+          seen.push(url);
+          assert.equal(init.headers.Authorization, "Bearer graph-token");
+          return seen.length === 1 ? Response.json({ "value": [{ id: "one" }], "@odata.nextLink": next }) : Response.json({ value: [{ id: "two" }] });
+        },
+      }
+    );
+    const call = async (args) => {
+      const response = await handler(request(env.TODO_MCP_PUBLIC_URL, "mcp-token", "tools/call", { name: "todo_list_tasks", arguments: { listId: "list+=", ...args } }));
+      assert.equal(response.status, 200);
+      return (await response.json()).result;
+    };
+    const first = await call({ top: 1, includeCompleted: false });
+    assert.ok(!first.isError, JSON.stringify(first));
+    assert.equal(JSON.parse(first.content[0].text).nextCursor, next);
+    assert.equal(new URL(seen[0]).searchParams.get("$filter"), "status ne 'completed'");
+    const second = await call({ cursor: next });
+    assert.ok(!second.isError, JSON.stringify(second));
+    assert.deepEqual(JSON.parse(second.content[0].text).items, [{ id: "two" }]);
+    assert.equal(seen[1], next);
+    assert.equal((await call({ cursor: next.replace("user-a", "user-b") })).isError, true);
+    assert.equal(seen.length, 2);
+  }
 });
 
 test("Node entry point serves the same authenticated protocol", { timeout: 15000 }, async (t) => {

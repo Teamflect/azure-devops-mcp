@@ -83,6 +83,22 @@ test("all tools use their intended Graph routes and verbs", async (t) => {
   }
 });
 
+test("task reads can exclude completed tasks without changing the default or a continuation URL", async (t) => {
+  const { client, requests } = await harness(t);
+  for (const includeCompleted of [undefined, true, false]) {
+    const result = await client.callTool({
+      name: "todo_list_tasks",
+      arguments: { listId: "list", top: 1, ...(includeCompleted === undefined ? {} : { includeCompleted }) },
+    });
+    assert.ok(!result.isError, JSON.stringify(result));
+    assert.equal(requests.at(-1).url.searchParams.get("$filter"), includeCompleted === false ? "status ne 'completed'" : null);
+  }
+  const cursor = "https://graph.microsoft.com/v1.0/me/todo/lists/list/tasks?$filter=status%20ne%20%27completed%27&$skiptoken=A%2BB%3D&$top=1";
+  const result = await client.callTool({ name: "todo_list_tasks", arguments: { listId: "list", cursor, top: 20, includeCompleted: true } });
+  assert.ok(!result.isError, JSON.stringify(result));
+  assert.equal(requests.at(-1).url.href, cursor);
+});
+
 test("preserves explicit date/time zones, enables reminders, and escapes plain notes", async (t) => {
   const { client, requests } = await harness(t);
   const time = {
