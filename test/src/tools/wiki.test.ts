@@ -960,6 +960,142 @@ describe("configureWikiTools", () => {
       expect(result.isError).toBeUndefined();
     });
 
+    it("should partially update an existing wiki page when matchText is unique", async () => {
+      configureWikiTools(server, tokenProvider, connectionProvider, userAgentProvider);
+      const call = (server.tool as jest.Mock).mock.calls.find(([toolName]) => toolName === "wiki_create_or_update_page");
+      if (!call) throw new Error("wiki_create_or_update_page tool not registered");
+      const [, , , handler] = call;
+
+      const mockStream = {
+        setEncoding: jest.fn(),
+        on: function (event: string, cb: (chunk?: unknown) => void) {
+          if (event === "data") {
+            setImmediate(() => cb("Intro\nOld section\nOutro"));
+          }
+          if (event === "end") {
+            setImmediate(() => cb());
+          }
+          return this;
+        },
+      };
+      mockWikiApi.getPageText.mockResolvedValueOnce(mockStream as unknown);
+
+      mockFetch
+        .mockResolvedValueOnce({
+          ok: true,
+          headers: {
+            get: jest.fn().mockReturnValue('W/"test-etag"'),
+          },
+        })
+        .mockResolvedValueOnce({
+          ok: true,
+          json: jest.fn().mockResolvedValue({
+            path: "/Home",
+            id: 123,
+            content: "Intro\nNew section\nOutro",
+          }),
+        });
+
+      const params = {
+        wikiIdentifier: "wiki1",
+        path: "/Home",
+        matchText: "Old section",
+        replaceText: "New section",
+        project: "proj1",
+      };
+
+      const result = await handler(params);
+
+      expect(mockWikiApi.getPageText).toHaveBeenCalledWith("proj1", "wiki1", "/Home", undefined, undefined, true);
+      expect(mockFetch).toHaveBeenCalledTimes(2);
+      expect(mockFetch).toHaveBeenNthCalledWith(
+        2,
+        "https://dev.azure.com/testorg/proj1/_apis/wiki/wikis/wiki1/pages?path=%2FHome&versionDescriptor.versionType=branch&versionDescriptor.version=wikiMaster&api-version=7.1",
+        {
+          method: "PUT",
+          headers: {
+            "Authorization": "Bearer test-token",
+            "Content-Type": "application/json",
+            "User-Agent": "Jest",
+            "If-Match": 'W/"test-etag"',
+          },
+          body: JSON.stringify({ content: "Intro\nNew section\nOutro" }),
+        }
+      );
+      expect(result.content[0].text).toContain("Successfully partially updated wiki page at path: /Home");
+      expect(result.isError).toBeUndefined();
+    });
+
+    it("should fail partial update when matchText is not found", async () => {
+      configureWikiTools(server, tokenProvider, connectionProvider, userAgentProvider);
+      const call = (server.tool as jest.Mock).mock.calls.find(([toolName]) => toolName === "wiki_create_or_update_page");
+      if (!call) throw new Error("wiki_create_or_update_page tool not registered");
+      const [, , , handler] = call;
+
+      const mockStream = {
+        setEncoding: jest.fn(),
+        on: function (event: string, cb: (chunk?: unknown) => void) {
+          if (event === "data") {
+            setImmediate(() => cb("Intro\nExisting section\nOutro"));
+          }
+          if (event === "end") {
+            setImmediate(() => cb());
+          }
+          return this;
+        },
+      };
+      mockWikiApi.getPageText.mockResolvedValueOnce(mockStream as unknown);
+
+      const params = {
+        wikiIdentifier: "wiki1",
+        path: "/Home",
+        matchText: "Missing section",
+        replaceText: "New section",
+        project: "proj1",
+      };
+
+      const result = await handler(params);
+
+      expect(mockFetch).not.toHaveBeenCalled();
+      expect(result.isError).toBe(true);
+      expect(result.content[0].text).toContain("Partial update matchText was not found in the existing page");
+    });
+
+    it("should fail partial update when matchText is ambiguous", async () => {
+      configureWikiTools(server, tokenProvider, connectionProvider, userAgentProvider);
+      const call = (server.tool as jest.Mock).mock.calls.find(([toolName]) => toolName === "wiki_create_or_update_page");
+      if (!call) throw new Error("wiki_create_or_update_page tool not registered");
+      const [, , , handler] = call;
+
+      const mockStream = {
+        setEncoding: jest.fn(),
+        on: function (event: string, cb: (chunk?: unknown) => void) {
+          if (event === "data") {
+            setImmediate(() => cb("Repeat\nRepeat\nOutro"));
+          }
+          if (event === "end") {
+            setImmediate(() => cb());
+          }
+          return this;
+        },
+      };
+      mockWikiApi.getPageText.mockResolvedValueOnce(mockStream as unknown);
+
+      const params = {
+        wikiIdentifier: "wiki1",
+        path: "/Home",
+        matchText: "Repeat",
+        replaceText: "Updated",
+        project: "proj1",
+      };
+
+      const result = await handler(params);
+
+      expect(mockFetch).not.toHaveBeenCalled();
+      expect(result.isError).toBe(true);
+      expect(result.content[0].text).toContain("Partial update matchText matched 2 times");
+    });
+
     it("should handle API errors correctly", async () => {
       configureWikiTools(server, tokenProvider, connectionProvider, userAgentProvider);
       const call = (server.tool as jest.Mock).mock.calls.find(([toolName]) => toolName === "wiki_create_or_update_page");

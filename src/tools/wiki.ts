@@ -3,6 +3,7 @@
 
 import { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
 import { z } from "zod";
+import type { IWikiApi } from "azure-devops-node-api/WikiApi.js";
 import { WikiPagesBatchRequest } from "azure-devops-node-api/interfaces/WikiInterfaces.js";
 import { apiVersion } from "../utils.js";
 import { formatAuthorizationHeader } from "../shared/ado-auth.js";
@@ -283,113 +284,110 @@ function configureWikiTools(server: McpServer, tokenProvider: TokenProvider, con
 
   server.tool(
     WIKI_TOOLS.create_or_update_page,
-    "Create or update a wiki page with content.",
+    "Create or update a wiki page with content, or partially update a page by replacing a uniquely matched segment.",
     {
       wikiIdentifier: z.string().describe("The unique identifier or name of the wiki."),
       path: z.string().describe("The path of the wiki page (e.g., '/Home' or '/Documentation/Setup')."),
-      content: z.string().describe("The content of the wiki page in markdown format."),
+      content: z.string().optional().describe("The full content of the wiki page in markdown format. Use this for full-page create/replace operations."),
+      matchText: z.string().optional().describe("Exact text to find in the existing page for a partial update. Must match exactly once."),
+      replaceText: z.string().optional().describe("Replacement text for the matched segment during a partial update."),
       project: z.string().optional().describe("The project name or ID where the wiki is located. If not provided, the default project will be used."),
       etag: z.string().optional().describe("ETag for editing existing pages (optional, will be fetched if not provided)."),
       branch: z.string().default("wikiMaster").describe("The branch name for the wiki repository. Defaults to 'wikiMaster' which is the default branch for Azure DevOps wikis."),
     },
-    async ({ wikiIdentifier, path, content, project, etag, branch = "wikiMaster" }, extra) => {
+    async ({ wikiIdentifier, path, content, matchText, replaceText, project, etag, branch = "wikiMaster" }, extra) => {
       try {
         const connection = await connectionProvider(extra);
         const accessToken = await tokenProvider(extra);
+        const projectParam = project || "";
+        const isPartialUpdate = matchText !== undefined || replaceText !== undefined;
+
+        if (isPartialUpdate) {
+          if (!matchText || replaceText === undefined) {
+            throw new Error("Partial updates require both 'matchText' and 'replaceText'.");
+          }
+
+          if (content !== undefined) {
+            throw new Error("Provide either full-page 'content' or partial-update fields ('matchText' and 'replaceText'), not both.");
+          }
+        } else if (content === undefined) {
+          throw new Error("Full page create/update requires 'content'.");
+        }
 
         // Normalize the path
         const normalizedPath = path.startsWith("/") ? path : `/${path}`;
-        const encodedPath = encodeURIComponent(normalizedPath);
+        const url = buildWikiPageUrl(connection.serverUrl, projectParam, wikiIdentifier, normalizedPath, branch);
 
-        // Build the URL for the wiki page API with version descriptor
-        const baseUrl = connection.serverUrl;
-        const projectParam = project || "";
-        const url = `${baseUrl}/${projectParam}/_apis/wiki/wikis/${wikiIdentifier}/pages?path=${encodedPath}&versionDescriptor.versionType=branch&versionDescriptor.version=${encodeURIComponent(branch)}&api-version=7.1`;
+        if (isPartialUpdate) {
+          const wikiApi = await connection.getWikiApi();
+          const existingContent = await getExistingWikiPageContent(wikiApi, projectParam, wikiIdentifier, normalizedPath);
+          const matchCount = countExactMatches(existingContent, matchText!);
 
-        // First, try to create a new page (PUT without ETag)
-        try {
-          const createResponse = await fetch(url, {
-            method: "PUT",
-            headers: {
-              "Authorization": formatAuthorizationHeader(accessToken, authScheme),
-              "Content-Type": "application/json",
-              "User-Agent": userAgentProvider(),
-            },
-            body: JSON.stringify({ content: content }),
-          });
+          if (matchCount === 0) {
+            throw new Error("Partial update matchText was not found in the existing page.");
+          }
 
-          if (createResponse.ok) {
-            const result = await createResponse.json();
+          if (matchCount > 1) {
+            throw new Error(`Partial update matchText matched ${matchCount} times. Provide a more specific match.`);
+          }
+
+          const currentEtag = etag || (await fetchExistingPageEtag(url, accessToken, userAgentProvider, authScheme));
+          const updatedContent = existingContent.replace(matchText!, replaceText!);
+          const updateResponse = await putWikiPageContent(url, accessToken, updatedContent, userAgentProvider, authScheme, currentEtag);
+
+          if (updateResponse.ok) {
+            const result = await updateResponse.json();
             return {
               content: [
                 {
                   type: "text",
-                  text: `Successfully created wiki page at path: ${normalizedPath}. Response: ${JSON.stringify(result, null, 2)}`,
+                  text: `Successfully partially updated wiki page at path: ${normalizedPath}. Replaced 1 matched segment. Response: ${JSON.stringify(result, null, 2)}`,
                 },
               ],
             };
           }
 
-          // If creation failed with 409 (Conflict) or 500 (Page exists), try to update it
-          if (createResponse.status === 409 || createResponse.status === 500) {
-            // Page exists, we need to get the ETag and update it
-            let currentEtag = etag;
+          const errorText = await updateResponse.text();
+          throw new Error(`Failed to update page (${updateResponse.status}): ${errorText}`);
+        }
 
-            if (!currentEtag) {
-              // Fetch current page to get ETag
-              const getResponse = await fetch(url, {
-                method: "GET",
-                headers: {
-                  "Authorization": formatAuthorizationHeader(accessToken, authScheme),
-                  "User-Agent": userAgentProvider(),
-                },
-              });
+        const createResponse = await putWikiPageContent(url, accessToken, content!, userAgentProvider, authScheme);
 
-              if (getResponse.ok) {
-                currentEtag = getResponse.headers.get("etag") || getResponse.headers.get("ETag") || undefined;
-                if (!currentEtag) {
-                  const pageData = await getResponse.json();
-                  currentEtag = pageData.eTag;
-                }
-              }
-
-              if (!currentEtag) {
-                throw new Error("Could not retrieve ETag for existing page");
-              }
-            }
-
-            // Now update the existing page with ETag
-            const updateResponse = await fetch(url, {
-              method: "PUT",
-              headers: {
-                "Authorization": formatAuthorizationHeader(accessToken, authScheme),
-                "Content-Type": "application/json",
-                "User-Agent": userAgentProvider(),
-                "If-Match": currentEtag,
+        if (createResponse.ok) {
+          const result = await createResponse.json();
+          return {
+            content: [
+              {
+                type: "text",
+                text: `Successfully created wiki page at path: ${normalizedPath}. Response: ${JSON.stringify(result, null, 2)}`,
               },
-              body: JSON.stringify({ content: content }),
-            });
+            ],
+          };
+        }
 
-            if (updateResponse.ok) {
-              const result = await updateResponse.json();
-              return {
-                content: [
-                  {
-                    type: "text",
-                    text: `Successfully updated wiki page at path: ${normalizedPath}. Response: ${JSON.stringify(result, null, 2)}`,
-                  },
-                ],
-              };
-            } else {
-              const errorText = await updateResponse.text();
-              throw new Error(`Failed to update page (${updateResponse.status}): ${errorText}`);
-            }
+        // If creation failed with 409 (Conflict) or 500 (Page exists), try to update it
+        if (createResponse.status === 409 || createResponse.status === 500) {
+          const currentEtag = etag || (await fetchExistingPageEtag(url, accessToken, userAgentProvider, authScheme));
+
+          const updateResponse = await putWikiPageContent(url, accessToken, content!, userAgentProvider, authScheme, currentEtag);
+
+          if (updateResponse.ok) {
+            const result = await updateResponse.json();
+            return {
+              content: [
+                {
+                  type: "text",
+                  text: `Successfully updated wiki page at path: ${normalizedPath}. Response: ${JSON.stringify(result, null, 2)}`,
+                },
+              ],
+            };
           } else {
-            const errorText = await createResponse.text();
-            throw new Error(`Failed to create page (${createResponse.status}): ${errorText}`);
+            const errorText = await updateResponse.text();
+            throw new Error(`Failed to update page (${updateResponse.status}): ${errorText}`);
           }
-        } catch (fetchError) {
-          throw fetchError;
+        } else {
+          const errorText = await createResponse.text();
+          throw new Error(`Failed to create page (${createResponse.status}): ${errorText}`);
         }
       } catch (error) {
         const errorMessage = error instanceof Error ? error.message : "Unknown error occurred";
@@ -401,6 +399,77 @@ function configureWikiTools(server: McpServer, tokenProvider: TokenProvider, con
       }
     }
   );
+}
+
+function buildWikiPageUrl(baseUrl: string, project: string, wikiIdentifier: string, path: string, branch: string): string {
+  const encodedPath = encodeURIComponent(path);
+  return `${baseUrl}/${project}/_apis/wiki/wikis/${wikiIdentifier}/pages?path=${encodedPath}&versionDescriptor.versionType=branch&versionDescriptor.version=${encodeURIComponent(branch)}&api-version=7.1`;
+}
+
+async function fetchExistingPageEtag(url: string, accessToken: string, userAgentProvider: () => string, authScheme: AuthScheme): Promise<string> {
+  const getResponse = await fetch(url, {
+    method: "GET",
+    headers: {
+      "Authorization": formatAuthorizationHeader(accessToken, authScheme),
+      "User-Agent": userAgentProvider(),
+    },
+  });
+
+  if (!getResponse.ok) {
+    throw new Error("Could not retrieve ETag for existing page");
+  }
+
+  const etag = getResponse.headers.get("etag") || getResponse.headers.get("ETag") || undefined;
+  if (etag) {
+    return etag;
+  }
+
+  const pageData = await getResponse.json();
+  if (pageData?.eTag) {
+    return pageData.eTag;
+  }
+
+  throw new Error("Could not retrieve ETag for existing page");
+}
+
+async function putWikiPageContent(url: string, accessToken: string, content: string, userAgentProvider: () => string, authScheme: AuthScheme, etag?: string): Promise<Response> {
+  return fetch(url, {
+    method: "PUT",
+    headers: {
+      "Authorization": formatAuthorizationHeader(accessToken, authScheme),
+      "Content-Type": "application/json",
+      "User-Agent": userAgentProvider(),
+      ...(etag ? { "If-Match": etag } : {}),
+    },
+    body: JSON.stringify({ content }),
+  });
+}
+
+async function getExistingWikiPageContent(wikiApi: IWikiApi, project: string, wikiIdentifier: string, path: string): Promise<string> {
+  const stream = await wikiApi.getPageText(project, wikiIdentifier, path, undefined, undefined, true);
+  if (!stream) {
+    throw new Error("Partial updates require an existing wiki page with readable content.");
+  }
+
+  return streamToString(stream as NodeJS.ReadableStream);
+}
+
+function countExactMatches(content: string, matchText: string): number {
+  if (matchText.length === 0) {
+    return 0;
+  }
+
+  let count = 0;
+  let startIndex = 0;
+
+  while (true) {
+    const index = content.indexOf(matchText, startIndex);
+    if (index === -1) {
+      return count;
+    }
+    count += 1;
+    startIndex = index + matchText.length;
+  }
 }
 
 function streamToString(stream: NodeJS.ReadableStream): Promise<string> {
