@@ -9,7 +9,11 @@ import type { AuthInfo } from "@modelcontextprotocol/sdk/server/auth/types.js";
 import { RemoteOAuth, type AuthResult, type RemoteAuthorization } from "./remote-oauth.js";
 import { isInternalEntraIdentity } from "./entra-identity.js";
 
+import { sharePointScope } from "../knowledge/restored.js";
+
 export interface BrokerEnv {
+  KNOWLEDGE_MCP_PUBLIC_URL?: string;
+  KNOWLEDGE_MCP_OAUTH_SCOPE?: string;
   MCP_OAUTH_ISSUER?: string;
   OAUTH_KV?: unknown;
   ADO_AUTH_TYPE?: string;
@@ -142,6 +146,7 @@ export class OAuthBroker {
       undefined,
       "access the shared Canny workspace as a Teamflect work account within the server's configured write permissions"
     );
+    add(env.KNOWLEDGE_MCP_PUBLIC_URL, env.KNOWLEDGE_MCP_OAUTH_SCOPE ?? "knowledge.access", sharePointScope, "read Teamflect Knowledge and submit proposed updates to its review inbox");
     if (!this.resources.length) throw new Error("Configure at least one MCP resource for the OAuth broker.");
     this.keySet = dependencies.keySet ?? createRemoteJWKSet(new URL(`https://login.microsoftonline.com/${this.tenant}/discovery/v2.0/keys`));
     this.fetchMicrosoft = dependencies.fetch ?? fetch;

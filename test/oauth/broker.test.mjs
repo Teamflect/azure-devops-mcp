@@ -607,3 +607,18 @@ test("Worker serves Canny to every home-tenant work account with workspace-key a
   }
   assert.ok(!JSON.stringify([...f.env.OAUTH_KV.records.values()]).includes("canny-workspace-secret"));
 });
+
+test("Knowledge metadata and Microsoft scope remain a separate Sites.Selected resource", async () => {
+  const knowledge = `${issuer}/knowledge/mcp`;
+  const f = fixture({}, { KNOWLEDGE_MCP_PUBLIC_URL: knowledge, KNOWLEDGE_MCP_OAUTH_SCOPE: "knowledge.access" });
+  const metadata = await (await f.fetchFn(`${issuer}/.well-known/oauth-authorization-server`)).json();
+  assert.ok(metadata.scopes_supported.includes("knowledge.access"));
+  const flow = await begin(f, { resource: knowledge, scope: "knowledge.access", user: "knowledge-user" });
+  assert.equal((await approve(f, flow)).status, 302);
+  const upstream = flow.upstream;
+  assert.ok(upstream.searchParams.get("scope").includes("https://teambleecom.sharepoint.com/Sites.Selected"));
+  assert.ok(!upstream.searchParams.get("scope").includes("Sites.ReadWrite.All"));
+  const challenge = await f.broker.getResource(knowledge).authenticate(undefined);
+  assert.equal(challenge.response.status, 401);
+  assert.match(challenge.response.headers.get("WWW-Authenticate"), /knowledge\/mcp/);
+});

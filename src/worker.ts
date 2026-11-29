@@ -15,9 +15,10 @@ import { createClientSecretTokenProvider } from "./shared/client-secret-auth.js"
 import { RemoteOAuth, type RemoteAuthorization } from "./shared/remote-oauth.js";
 import { createTodoEndpoint, type TodoEnv } from "./todo/endpoint.js";
 import { createCannyEndpoint, type CannyEnv } from "./canny/endpoint.js";
+import { createKnowledgeEndpoint, type KnowledgeEnv } from "./knowledge/endpoint.js";
 import type { OAuthBroker, BrokerEnv } from "./shared/oauth-broker.js";
 
-export interface Env extends TodoEnv, CannyEnv, BrokerEnv {
+export interface Env extends TodoEnv, CannyEnv, BrokerEnv, KnowledgeEnv {
   ADO_ORG: string;
   ADO_AUTH_TYPE?: string;
   ADO_MCP_AUTH_TOKEN?: string;
@@ -51,6 +52,7 @@ interface WorkerState {
 const cachedStates = new WeakMap<Env, WorkerState>();
 const todoEndpoints = new WeakMap<Env, ReturnType<typeof createTodoEndpoint>>();
 const cannyEndpoints = new WeakMap<Env, ReturnType<typeof createCannyEndpoint>>();
+const knowledgeEndpoints = new WeakMap<Env, ReturnType<typeof createKnowledgeEndpoint>>();
 const oauthBrokers = new WeakMap<Env, Promise<OAuthBroker>>();
 
 function parseCsv(value: string | undefined): string[] {
@@ -61,7 +63,7 @@ function parseCsv(value: string | undefined): string[] {
     .filter(Boolean);
 }
 
-function getEnvValue(env: Env, key: keyof Omit<Env, "OAUTH_KV">): string | undefined {
+function getEnvValue(env: Env, key: keyof Omit<Env, "OAUTH_KV" | "KNOWLEDGE_RECEIPTS">): string | undefined {
   return env[key];
 }
 
@@ -204,6 +206,11 @@ export default {
       );
     const canny = cannyEndpoints.get(env);
     if (canny?.matches(url.pathname)) return canny.handle(request);
+    if (env.KNOWLEDGE_MCP_PUBLIC_URL) {
+      if (!knowledgeEndpoints.has(env)) knowledgeEndpoints.set(env, createKnowledgeEndpoint(env, broker?.getResource(env.KNOWLEDGE_MCP_PUBLIC_URL)));
+      const knowledge = knowledgeEndpoints.get(env);
+      if (knowledge?.matches(url.pathname)) return knowledge.handle(request);
+    }
     const state = await initWorker(env, broker);
     const metadata = state.oauth?.metadata(url.pathname, request.method);
     if (metadata) return metadata;

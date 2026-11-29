@@ -131,7 +131,7 @@ This server supports the MCP Streamable HTTP transport for remote hosting (for e
 
 The same project and deployment can also expose Microsoft To Do at `/todo/mcp`, alongside Azure DevOps at `/mcp`. The Cloudflare OAuth broker uses one Entra app for both endpoints and automatically onboards MCP clients. Microsoft access and refresh tokens are saved in encrypted KV grants for each user connection. See [To Do endpoint setup](./docs/TODO-MCP.md).
 
-The Worker can also expose Canny at `/canny/mcp` to Teamflect work accounts, using Microsoft sign-in and a server-held Canny API key. It provides 12 read tools and 6 optional write tools. See [Canny endpoint setup](./docs/CANNY-MCP.md).
+The same Worker can expose Teamflect Knowledge at `/knowledge/mcp`; see [Knowledge endpoint and recovery notes](docs/KNOWLEDGE-MCP.md). The Worker can also expose Canny at `/canny/mcp` to Teamflect work accounts, using Microsoft sign-in and a server-held Canny API key. It provides 12 read tools and 6 optional write tools. See [Canny endpoint setup](./docs/CANNY-MCP.md).
 
 For per-user Microsoft sign-in, see [remote OAuth setup](./docs/REMOTE-OAUTH.md). The Worker broker uses a single Microsoft callback and requires no client-specific Entra registrations. The Node HTTP transport also retains direct-Entra/OBO support for existing integrations.
 

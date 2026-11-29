@@ -34,10 +34,17 @@ TODO_MCP_OAUTH_SCOPE = "todo.access"
 CANNY_MCP_PUBLIC_URL = "https://devopsmcp.teamflect.com/canny/mcp"
 CANNY_MCP_OAUTH_SCOPE = "canny.access"
 CANNY_MCP_ENABLE_WRITES = "false"
+KNOWLEDGE_MCP_PUBLIC_URL = "https://devopsmcp.teamflect.com/knowledge/mcp"
+KNOWLEDGE_MCP_OAUTH_SCOPE = "knowledge.access"
 
 [[kv_namespaces]]
 binding = "OAUTH_KV"
 id = "b56f1632d2d14490820e8e03ac2b6c0b"
+
+[[d1_databases]]
+binding = "KNOWLEDGE_RECEIPTS"
+database_name = "teamflect-knowledge-receipts"
+database_id = "0abecf7f-7f36-41f5-a0ee-772050351ccc"
 
 [observability]
 enabled = false

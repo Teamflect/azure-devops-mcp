@@ -16,7 +16,8 @@
       "@tools/*": ["tools/*"],
       "@config/*": ["config/*"],
       "@utils": ["utils.js"]
-    }
+    },
+    "allowJs": true
   },
   "include": ["./src/**/*", "./docs/**/*"],
   "exclude": ["node_modules", "dist"]
