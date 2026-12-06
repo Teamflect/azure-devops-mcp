@@ -16,9 +16,10 @@ import { RemoteOAuth, type RemoteAuthorization } from "./shared/remote-oauth.js"
 import { createTodoEndpoint, type TodoEnv } from "./todo/endpoint.js";
 import { createCannyEndpoint, type CannyEnv } from "./canny/endpoint.js";
 import { createKnowledgeEndpoint, type KnowledgeEnv } from "./knowledge/endpoint.js";
+import { createMarketingEndpoint, type MarketingEnv } from "./marketing/endpoint.js";
 import type { OAuthBroker, BrokerEnv } from "./shared/oauth-broker.js";
 
-export interface Env extends TodoEnv, CannyEnv, BrokerEnv, KnowledgeEnv {
+export interface Env extends TodoEnv, CannyEnv, BrokerEnv, KnowledgeEnv, MarketingEnv {
   ADO_ORG: string;
   ADO_AUTH_TYPE?: string;
   ADO_MCP_AUTH_TOKEN?: string;
@@ -53,6 +54,7 @@ const cachedStates = new WeakMap<Env, WorkerState>();
 const todoEndpoints = new WeakMap<Env, ReturnType<typeof createTodoEndpoint>>();
 const cannyEndpoints = new WeakMap<Env, ReturnType<typeof createCannyEndpoint>>();
 const knowledgeEndpoints = new WeakMap<Env, ReturnType<typeof createKnowledgeEndpoint>>();
+const marketingEndpoints = new WeakMap<Env, ReturnType<typeof createMarketingEndpoint>>();
 const oauthBrokers = new WeakMap<Env, Promise<OAuthBroker>>();
 
 function parseCsv(value: string | undefined): string[] {
@@ -63,7 +65,7 @@ function parseCsv(value: string | undefined): string[] {
     .filter(Boolean);
 }
 
-function getEnvValue(env: Env, key: keyof Omit<Env, "OAUTH_KV" | "KNOWLEDGE_RECEIPTS">): string | undefined {
+function getEnvValue(env: Env, key: keyof Omit<Env, "OAUTH_KV" | "KNOWLEDGE_RECEIPTS" | "MARKETING_INSIGHTS">): string | undefined {
   return env[key];
 }
 
@@ -191,6 +193,17 @@ export default {
         );
       broker = await oauthBrokers.get(env);
       if (broker?.matches(url.pathname)) return broker.handle(request, ctx);
+    }
+    if (env.MARKETING_MCP_PUBLIC_URL) {
+      if (!marketingEndpoints.has(env)) {
+        const reserved = [env.MCP_HTTP_PATH ?? "/mcp", env.TODO_MCP_PUBLIC_URL ? new URL(env.TODO_MCP_PUBLIC_URL).pathname : "/todo/mcp"];
+        for (const publicUrl of [env.CANNY_MCP_PUBLIC_URL, env.KNOWLEDGE_MCP_PUBLIC_URL]) {
+          if (publicUrl) reserved.push(new URL(publicUrl).pathname);
+        }
+        marketingEndpoints.set(env, createMarketingEndpoint(env, reserved, broker?.getResource(env.MARKETING_MCP_PUBLIC_URL)));
+      }
+      const marketing = marketingEndpoints.get(env);
+      if (marketing?.matches(url.pathname)) return marketing.handle(request);
     }
     if (!todoEndpoints.has(env)) todoEndpoints.set(env, createTodoEndpoint(env, env.MCP_HTTP_PATH ?? "/mcp", broker?.getResource(env.TODO_MCP_PUBLIC_URL)));
     const todo = todoEndpoints.get(env);

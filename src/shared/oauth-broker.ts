@@ -26,6 +26,8 @@ export interface BrokerEnv {
   TODO_MCP_OAUTH_SCOPE?: string;
   CANNY_MCP_PUBLIC_URL?: string;
   CANNY_MCP_OAUTH_SCOPE?: string;
+  MARKETING_MCP_PUBLIC_URL?: string;
+  MARKETING_MCP_OAUTH_SCOPE?: string;
 }
 
 interface Resource {
@@ -147,6 +149,7 @@ export class OAuthBroker {
       "access the shared Canny workspace as a Teamflect work account within the server's configured write permissions"
     );
     add(env.KNOWLEDGE_MCP_PUBLIC_URL, env.KNOWLEDGE_MCP_OAUTH_SCOPE ?? "knowledge.access", sharePointScope, "read Teamflect Knowledge and submit proposed updates to its review inbox");
+    add(env.MARKETING_MCP_PUBLIC_URL, env.MARKETING_MCP_OAUTH_SCOPE ?? "marketing.access", undefined, "read aggregate Teamflect Marketing Insights reports");
     if (!this.resources.length) throw new Error("Configure at least one MCP resource for the OAuth broker.");
     this.keySet = dependencies.keySet ?? createRemoteJWKSet(new URL(`https://login.microsoftonline.com/${this.tenant}/discovery/v2.0/keys`));
     this.fetchMicrosoft = dependencies.fetch ?? fetch;
