@@ -33,6 +33,15 @@ TODO_MCP_OAUTH_SCOPE = "todo.access"
 # CANNY_MCP_OAUTH_SCOPE = "canny.access"
 # CANNY_MCP_ENABLE_WRITES = "false"
 
+# Optional Marketing Insights endpoint. Enable both the resource and the service binding.
+# MARKETING_MCP_PUBLIC_URL = "https://devopsmcp.teamflect.com/marketing/mcp"
+# MARKETING_MCP_OAUTH_SCOPE = "marketing.access"
+
+# [[services]]
+# binding = "MARKETING_INSIGHTS"
+# service = "teamflect-insights"
+# entrypoint = "MarketingReports"
+
 [[kv_namespaces]]
 binding = "OAUTH_KV"
 id = "b56f1632d2d14490820e8e03ac2b6c0b"

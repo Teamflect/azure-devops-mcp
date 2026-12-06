@@ -37,6 +37,15 @@ CANNY_MCP_ENABLE_WRITES = "false"
 KNOWLEDGE_MCP_PUBLIC_URL = "https://devopsmcp.teamflect.com/knowledge/mcp"
 KNOWLEDGE_MCP_OAUTH_SCOPE = "knowledge.access"
 
+# Enable after the Insights Worker exports MarketingReports.
+# MARKETING_MCP_PUBLIC_URL = "https://devopsmcp.teamflect.com/marketing/mcp"
+# MARKETING_MCP_OAUTH_SCOPE = "marketing.access"
+
+# [[services]]
+# binding = "MARKETING_INSIGHTS"
+# service = "teamflect-insights"
+# entrypoint = "MarketingReports"
+
 [[kv_namespaces]]
 binding = "OAUTH_KV"
 id = "b56f1632d2d14490820e8e03ac2b6c0b"

@@ -622,3 +622,46 @@ test("Knowledge metadata and Microsoft scope remain a separate Sites.Selected re
   assert.equal(challenge.response.status, 401);
   assert.match(challenge.response.headers.get("WWW-Authenticate"), /knowledge\/mcp/);
 });
+
+test("Marketing Insights uses identity-only OAuth and accepts only tokens for its resource", async () => {
+  const resource = issuer + "/marketing/mcp";
+  const f = fixture({}, { MARKETING_MCP_PUBLIC_URL: resource });
+  const flow = await connect(f, { resource, scope: "marketing.access" });
+  assert.equal(flow.upstream.searchParams.get("scope"), "openid profile offline_access");
+  const bearer = "Bearer " + flow.tokens.access_token;
+  const bridge = f.broker.getResource(resource);
+  const auth = await bridge.authenticate(bearer);
+  assert.equal(auth.authInfo.extra.organizationMember, true);
+  await assert.rejects(bridge.getDownstreamToken(auth.authInfo), /Microsoft sign-in/);
+  assert.equal((await f.broker.getResource(todo).authenticate(bearer)).response.status, 401);
+  const todoFlow = await connect(f);
+  assert.equal((await bridge.authenticate("Bearer " + todoFlow.tokens.access_token)).response.status, 401);
+  const metadata = await worker.fetch(new Request(issuer + "/.well-known/oauth-protected-resource/marketing/mcp"), f.env, ctx);
+  assert.deepEqual(await metadata.json(), { resource, authorization_servers: [issuer], scopes_supported: ["marketing.access"], bearer_methods_supported: ["header"] });
+  const response = await worker.fetch(new Request(resource, { method: "POST", headers: { Authorization: bearer } }), f.env, ctx);
+  assert.equal(response.status, 503);
+  assert.deepEqual(await response.json(), { error: "marketing_insights_not_configured" });
+
+  const yesterday = new Date(Date.now() - 86_400_000).toISOString().slice(0, 10);
+  const env = {
+    ...f.env,
+    MARKETING_INSIGHTS: {
+      async getReport(...args) {
+        assert.deepEqual(args, ["traffic", yesterday, yesterday]);
+        return { report: "traffic", sessions: 17 };
+      },
+    },
+  };
+  const call = await worker.fetch(
+    new Request(resource, {
+      method: "POST",
+      headers: { "Authorization": bearer, "Content-Type": "application/json", "Accept": "application/json, text/event-stream" },
+      body: JSON.stringify({ jsonrpc: "2.0", id: 1, method: "tools/call", params: { name: "marketing_get_traffic", arguments: { from: yesterday, to: yesterday } } }),
+    }),
+    env,
+    ctx
+  );
+  assert.equal(call.status, 200);
+  const payload = await call.json();
+  assert.deepEqual(JSON.parse(payload.result.content[0].text), { report: "traffic", sessions: 17 });
+});
