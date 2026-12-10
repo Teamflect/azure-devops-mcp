@@ -104,6 +104,86 @@ test("foreign URLs and draft pages cannot be returned as published knowledge", a
   await assert.rejects(client.page("page:1"), /published/);
 });
 
+function pageWrites({ existing = false, approvalRequired = false, rejectPublish = false } = {}) {
+  let page = existing ? row({ CanvasContent1: "[]" }) : undefined;
+  const writes = [];
+  const db = { prepare: () => ({ bind: () => ({ run: async () => ({ meta: { changes: 1 } }) }) }) };
+  const ep = createKnowledgeEndpoint({ ...env, KNOWLEDGE_RECEIPTS: db }, authorization(), async (target, init) => {
+    const { pathname, searchParams } = new URL(target);
+    if (init.method === "GET") {
+      if (pathname.endsWith("/items")) return Response.json({ value: page ? [page] : [] });
+      if (pathname.endsWith("/pages(1)")) {
+        return Response.json({ ...page, AbsoluteUrl: site + page.FileRef.slice(new URL(site).pathname.length) }, { headers: { ETag: page.OData__UIVersionString } });
+      }
+      assert.equal(searchParams.get("$select"), "EnableModeration");
+      return Response.json({ EnableModeration: approvalRequired });
+    }
+    const action = pathname.split("/").at(-1);
+    writes.push(action);
+    const data = init.body ? JSON.parse(init.body) : {};
+    switch (action) {
+      case "pages":
+        page = row({ FileRef: "/sites/TeamflectKnowledge/SitePages/New.aspx", CanvasContent1: "[]", File: { Level: 2 }, OData__UIVersionString: "0.1" });
+        return Response.json(page);
+      case "checkoutpage":
+        return new Response(null, { status: 204 });
+      case "savepage":
+        page = { ...page, ...data, File: { Level: 2 }, OData__UIVersionString: "1.1" };
+        return new Response(null, { status: 204 });
+      case "publish":
+        assert.equal(new Headers(init.headers).get("if-match"), page.OData__UIVersionString);
+        if (rejectPublish) return Response.json({}, { status: 403, headers: { SPRequestGuid: "publish-denied" } });
+        page = { ...page, File: { Level: 1 }, OData__UIVersionString: "2.0" };
+        return new Response(null, { status: 204 });
+      default:
+        assert.fail("Unexpected SharePoint write " + target);
+    }
+  });
+  const call = async (name, args) => {
+    const response = await ep.handle(request("tools/call", { name, arguments: args }));
+    const { result } = await response.json();
+    return { ...JSON.parse(result.content[0].text), isError: result.isError === true };
+  };
+  return { call, writes };
+}
+
+test("creating a page saves its initial body before publishing in the same call", async () => {
+  const { call, writes } = pageWrites();
+  const page = await call("knowledge_create_page", {
+    title: "New handbook page",
+    department: "company-wide",
+    blocks: [{ kind: "paragraph", text: "The first page revision." }],
+  });
+  assert.equal(page.isError, false, page.error);
+  assert.equal(page.status, "published");
+  assert.equal(page.controls[0].body, "The first page revision.");
+  assert.deepEqual(writes, ["pages", "savepage", "checkoutpage", "savepage", "publish"]);
+});
+
+test("editing saves and publishes in the same call", async () => {
+  const { call, writes } = pageWrites({ existing: true });
+  const { id, revision } = await call("knowledge_read_page_for_edit", { idOrUrl: "page:1" });
+  const page = await call("knowledge_edit_page", { idOrUrl: id, revision, title: "Updated ownership", operations: [] });
+  assert.equal(page.isError, false, page.error);
+  assert.equal(page.status, "published");
+  assert.equal(page.title, "Updated ownership");
+  assert.deepEqual(writes, ["checkoutpage", "savepage", "publish"]);
+});
+
+test("approval rules and publish failures identify the saved page for recovery", async () => {
+  for (const approvalRequired of [true, false]) {
+    const { call, writes } = pageWrites({ approvalRequired, rejectPublish: true });
+    const page = await call("knowledge_create_page", { title: "New handbook page", department: "company-wide" });
+    assert.equal(page.isError, true);
+    assert.match(page.error, /Saved page:1 .*Publication could not be confirmed/);
+    if (approvalRequired) assert.match(page.error, /SharePoint page approval workflow/);
+    else assert.equal(page.requestId, "publish-denied");
+    assert.equal(writes.includes("publish"), !approvalRequired);
+    const saved = await call("knowledge_read_page_for_edit", { idOrUrl: "page:1" });
+    assert.equal(saved.status, "draft");
+  }
+});
+
 test("continuations cannot send a SharePoint token to a different origin or collection", async () => {
   for (const next of ["https://attacker.example/items", site + "/_api/web/lists(guid'other')/items"]) {
     let calls = 0;
