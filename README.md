@@ -133,7 +133,7 @@ The same project and deployment can also expose Microsoft To Do at `/todo/mcp`, 
 
 The same Worker can expose Teamflect Knowledge at `/knowledge/mcp`; see [Knowledge endpoint and recovery notes](docs/KNOWLEDGE-MCP.md). The Worker can also expose Canny at `/canny/mcp` to Teamflect work accounts, using Microsoft sign-in and a server-held Canny API key. It provides 12 read tools and 6 optional write tools. See [Canny endpoint setup](./docs/CANNY-MCP.md).
 
-The optional Marketing Insights endpoint at `/marketing/mcp` gives Teamflect work accounts read-only access to aggregate first-party traffic, page and event reports. [Marketing Insights setup](./docs/MARKETING-MCP.md).
+The Marketing Insights endpoint at `/marketing/mcp` gives Teamflect work accounts read-only access to first-party analytics, including funnels, drop-offs, session cohorts and repeat visitor behavior. Start with `marketing_describe_data`. [Marketing Insights setup](./docs/MARKETING-MCP.md).
 
 For per-user Microsoft sign-in, see [remote OAuth setup](./docs/REMOTE-OAUTH.md). The Worker broker uses a single Microsoft callback and requires no client-specific Entra registrations. The Node HTTP transport also retains direct-Entra/OBO support for existing integrations.
 
