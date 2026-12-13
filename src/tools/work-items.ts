@@ -4,6 +4,7 @@
 import { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
 import { z } from "zod";
 import { batchApiVersion, markdownCommentsApiVersion, encodeFormattedValue } from "../utils.js";
+import { fieldPatches, hubspotField, initialFieldValue, isCompanyField, updateFieldValue, type CompanySnapshot, type FieldUpdate } from "../shared/work-item-fields.js";
 import { formatAuthorizationHeader } from "../shared/ado-auth.js";
 import type { AuthScheme } from "../shared/ado-auth.js";
 import type { ConnectionProvider, TokenProvider } from "../shared/mcp-context.js";
@@ -42,6 +43,21 @@ const QUERY_EXPAND_ENUM = ["None", "Wiql", "Clauses", "All", "Minimal"] as const
 const SEARCH_WORK_ITEMS_SORT_FIELD_ENUM = ["changedDate", "createdDate", "id"] as const;
 const SEARCH_WORK_ITEMS_SORT_DIRECTION_ENUM = ["desc", "asc"] as const;
 const DEFAULT_WORK_ITEM_FIELDS = ["System.Id", "System.WorkItemType", "System.Title", "System.State", "System.AssignedTo", "System.ChangedDate", "System.CreatedDate"];
+// Teamflect's Planning labels differ from the underlying Azure DevOps field names.
+const planningFields = new Map([
+  ["Domain", "Custom.Domain"],
+  ["Related Module", "Custom.RelatedModule"],
+  ["Tshirt", "Custom.Tshirt"],
+  ["QA Effort", "Custom.QAEffort"],
+  ["Priority", "Microsoft.VSTS.Common.Priority"],
+  ["Release date", "Custom.Releasedate"],
+  ["Tier", "Custom.Productmarketing"],
+]);
+const planningLabels = [...planningFields.keys()].join(", ");
+const resolveField = (name: string) => planningFields.get(name) ?? name;
+const fieldName = z.string().transform(resolveField);
+const requestedFields = z.array(fieldName.describe(`Field reference name or Planning label (${planningLabels}).`)).optional();
+
 const IDENTITY_FIELDS = [
   "System.AssignedTo",
   "System.CreatedBy",
@@ -344,7 +360,7 @@ function configureWorkItemTools(server: McpServer, tokenProvider: TokenProvider,
       state: z.array(z.string()).optional().describe("Filter by exact work item states."),
       assignedTo: z.array(z.string()).optional().describe("Filter by assigned-to users. Use exact display names or emails when possible."),
       areaPath: z.array(z.string()).optional().describe("Filter by exact area paths."),
-      fields: z.array(z.string()).optional().describe("Optional list of fields to include. Defaults to a compact work-item summary field set."),
+      fields: requestedFields.describe("Defaults to a compact work-item summary."),
       sortBy: z.enum(SEARCH_WORK_ITEMS_SORT_FIELD_ENUM).default("changedDate").describe("Sort field to use when the user asks for the latest work items. Defaults to 'changedDate'."),
       sortDirection: z.enum(SEARCH_WORK_ITEMS_SORT_DIRECTION_ENUM).default("desc").describe("Sort direction. Use 'desc' for latest/newest requests and 'asc' for oldest."),
       skip: z.number().default(0).describe("Number of matching work items to skip for pagination."),
@@ -433,7 +449,7 @@ function configureWorkItemTools(server: McpServer, tokenProvider: TokenProvider,
     "Retrieve list of work items by IDs in batch.",
     {
       ids: z.array(z.number()).describe("The IDs of the work items to retrieve."),
-      fields: z.array(z.string()).optional().describe("Optional list of fields to include in the response. If not provided, a hardcoded default set of fields will be used."),
+      fields: requestedFields.describe("Defaults to a summary of each work item."),
     },
     async ({ ids, fields }, extra) => {
       const project = FIXED_PROJECT_NAME;
@@ -469,7 +485,7 @@ function configureWorkItemTools(server: McpServer, tokenProvider: TokenProvider,
     "Get a single work item by ID.",
     {
       id: z.number().describe("The ID of the work item to retrieve."),
-      fields: z.array(z.string()).optional().describe("Optional list of fields to include in the response. If not provided, all fields will be returned."),
+      fields: requestedFields.describe("Omit to return all fields."),
       asOf: z.coerce.date().optional().describe("Optional date string to retrieve the work item as of a specific time. If not provided, the current state will be returned."),
       expand: z
         .enum(["all", "fields", "links", "none", "relations"])
@@ -857,33 +873,54 @@ function configureWorkItemTools(server: McpServer, tokenProvider: TokenProvider,
     }
   );
 
+  const companySnapshots = async (extra: Parameters<TokenProvider>[0], updates: (FieldUpdate & { id: number })[]) => {
+    const ids = [...new Set(updates.filter(({ path }) => isCompanyField(path)).map(({ id }) => id))];
+    const snapshots = new Map<number, CompanySnapshot>();
+    if (!ids.length) return snapshots;
+    const { value } = await requestAdoJson<{ value: CompanySnapshot[] }>(extra, `/${FIXED_PROJECT_NAME}/_apis/wit/workitemsbatch`, {
+      method: "POST",
+      body: { ids, fields: ["System.Id", hubspotField] },
+    });
+    for (const item of value) {
+      if (Number.isInteger(item.rev) && item.fields) snapshots.set(item.id, item);
+    }
+    for (const id of ids) {
+      if (!snapshots.has(id)) throw new Error(`Cannot read the current HubSpot selection and revision for work item ${id}.`);
+    }
+    return snapshots;
+  };
+
+  const updateFields = {
+    op: z
+      .string()
+      .transform((op) => op.toLowerCase())
+      .pipe(z.enum(["add", "replace", "remove"]))
+      .default("add")
+      .describe("Use add to set or change a field, replace for existing fields, or remove without value to clear the entire field."),
+    path: z
+      .string()
+      .transform((path) => path.replace(/^\/fields\/(.+)$/, (_, name: string) => "/fields/" + resolveField(name)))
+      .describe(`Use /fields/ followed by a reference name (e.g. Custom.Domain or Custom.HubspotCompanies) or a Planning label (${planningLabels}).`),
+    value: updateFieldValue
+      .optional()
+      .describe("Required unless removing. For Custom.HubspotCompanies use {add: [{id, name}], removeIds: [id]} or {set: [{id, name}]} for full replacement. Verify IDs in HubSpot first."),
+  };
+
   server.tool(
     WORKITEM_TOOLS.update_work_item,
-    "Update a work item by ID with specified fields.",
+    "Update standard or custom fields by ID. Use wit_get_work_item_type with planningFieldsOnly or customFieldsOnly for picklists. For HubSpot companies, add or unlink by verified company ID.",
     {
       id: z.number().describe("The ID of the work item to update."),
-      updates: z
-        .array(
-          z.object({
-            op: z
-              .string()
-              .transform((val) => val.toLowerCase())
-              .pipe(z.enum(["add", "replace", "remove"]))
-              .default("add")
-              .describe("The operation to perform on the field."),
-            path: z.string().describe("The path of the field to update, e.g., '/fields/System.Title'."),
-            value: z.string().describe("The new value for the field. This is required for 'Add' and 'Replace' operations, and should be omitted for 'Remove' operations."),
-          })
-        )
-        .describe("An array of field updates to apply to the work item."),
+      updates: z.array(z.object(updateFields).strict()).min(1).describe("Field changes to apply together. Combine all company changes in one entry."),
     },
     async ({ id, updates }, extra) => {
       try {
-        // Convert operation names to lowercase for API
-        const apiUpdates = updates.map((update) => ({
-          ...update,
-          op: update.op,
-        }));
+        const snapshots = await companySnapshots(
+          extra,
+          updates.map((update) => ({ ...update, id }))
+        );
+        const apiUpdates = fieldPatches(updates, snapshots.get(id));
+        if (!apiUpdates.length) return { content: [{ type: "text", text: JSON.stringify({ id, unchanged: true }) }] };
 
         const updatedWorkItem = await requestAdoJson<unknown>(extra, `/${encodeURIComponent(FIXED_PROJECT_NAME)}/_apis/wit/workitems/${id}`, {
           method: "PATCH",
@@ -907,13 +944,28 @@ function configureWorkItemTools(server: McpServer, tokenProvider: TokenProvider,
 
   server.tool(
     WORKITEM_TOOLS.get_work_item_type,
-    "Get metadata for a specific work item type definition, such as its fields and states. Do not use this to list work items of that type.",
+    "Get fields and states for a work item type. Use planningFieldsOnly or customFieldsOnly for field reference names, requirements and allowed picklist values.",
     {
       workItemType: z.string().describe("The exact work item type name whose definition you want to inspect."),
+      planningFieldsOnly: z.boolean().optional().describe(`Return available Planning fields by form label (${planningLabels}).`),
+      customFieldsOnly: z.boolean().optional().describe("Return just the custom fields and their allowed values for this type."),
     },
-    async ({ workItemType }, extra) => {
+    async ({ workItemType, customFieldsOnly, planningFieldsOnly }, extra) => {
       const project = FIXED_PROJECT_NAME;
       try {
+        if (customFieldsOnly && planningFieldsOnly) throw new Error("Choose either customFieldsOnly or planningFieldsOnly.");
+        if (customFieldsOnly || planningFieldsOnly) {
+          const { value } = await requestAdoJson<{ value: { referenceName: string }[] }>(extra, `/${project}/_apis/wit/workitemtypes/${encodeURIComponent(workItemType)}/fields`, {
+            query: { $expand: "all" },
+          });
+          const fields = planningFieldsOnly
+            ? [...planningFields].flatMap(([label, reference]) => {
+                const field = value.find((candidate) => candidate.referenceName === reference);
+                return field ? [{ ...field, label }] : [];
+              })
+            : value.filter((field) => field.referenceName.startsWith("Custom."));
+          return { content: [{ type: "text", text: JSON.stringify({ workItemType, fields }, null, 2) }] };
+        }
         const workItemTypeInfo = await requestAdoJson<unknown>(extra, `/${encodeURIComponent(project)}/_apis/wit/workitemtypes/${encodeURIComponent(workItemType)}`, { apiVersion: WIT_API_VERSION });
 
         return {
@@ -931,43 +983,26 @@ function configureWorkItemTools(server: McpServer, tokenProvider: TokenProvider,
 
   server.tool(
     WORKITEM_TOOLS.create_work_item,
-    "Create a new work item in a specified project and work item type.",
+    "Create a work item with standard and custom fields. Discover picklists via wit_get_work_item_type with planningFieldsOnly or customFieldsOnly.",
     {
       workItemType: z.string().describe("The type of work item to create, e.g., 'Task', 'Bug', etc."),
       fields: z
         .array(
           z.object({
-            name: z.string().describe("The name of the field, e.g., 'System.Title'."),
-            value: z.string().describe("The value of the field."),
+            name: fieldName.describe(`Field reference name (e.g. System.Title) or Planning label (${planningLabels}).`),
+            value: initialFieldValue.describe("Field value. For Custom.HubspotCompanies use {set: [{id, name}]} with verified HubSpot company IDs."),
             format: z.enum(["Html", "Markdown"]).optional().describe("the format of the field value, e.g., 'Html', 'Markdown'. Optional, defaults to 'Html'."),
           })
         )
-        .describe("A record of field names and values to set on the new work item. Each fild is the field name and each value is the corresponding value to set for that field."),
+        .describe("Fields to set on the new work item."),
     },
     async ({ workItemType, fields }, extra) => {
       const project = FIXED_PROJECT_NAME;
       try {
-        const document = fields.map(({ name, value, format }) => ({
-          op: "add",
-          path: `/fields/${name}`,
-          value: encodeFormattedValue(value, format),
-        }));
-
-        // Check if any field has format === "Markdown" and add the multilineFieldsFormat operation
-        // this should only happen for large text fields, but since we dont't know by field name, lets assume if the users
-        // passes a value longer than 50 characters, then we can set the format to Markdown
-        fields.forEach(({ name, value, format }) => {
-          if (value.length > 50 && format === "Markdown") {
-            document.push({
-              op: "add",
-              path: `/multilineFieldsFormat/${name}`,
-              value: "Markdown",
-            });
-          }
-        });
+        const document = fieldPatches(fields.map(({ name, value, format }) => ({ op: "add", path: `/fields/${name}`, value, format })));
 
         const newWorkItem = await requestAdoJson<unknown>(extra, `/${encodeURIComponent(project)}/_apis/wit/workitems/$${encodeURIComponent(workItemType)}`, {
-          method: "PATCH",
+          method: "POST",
           apiVersion: WIT_API_VERSION,
           contentType: "application/json-patch+json",
           body: document,
@@ -1079,53 +1114,46 @@ function configureWorkItemTools(server: McpServer, tokenProvider: TokenProvider,
 
   server.tool(
     WORKITEM_TOOLS.update_work_items_batch,
-    "Update work items in batch",
+    "Update standard and custom fields in batch, including HubSpot companies. Use the same field paths and values as wit_update_work_item.",
     {
       updates: z
         .array(
-          z.object({
-            op: z.enum(["Add", "Replace", "Remove"]).default("Add").describe("The operation to perform on the field."),
-            id: z.number().describe("The ID of the work item to update."),
-            path: z.string().describe("The path of the field to update, e.g., '/fields/System.Title'."),
-            value: z.string().describe("The new value for the field. This is required for 'add' and 'replace' operations, and should be omitted for 'remove' operations."),
-            format: z.enum(["Html", "Markdown"]).optional().describe("The format of the field value. Only to be used for large text fields. e.g., 'Html', 'Markdown'. Optional, defaults to 'Html'."),
-          })
+          z
+            .object({
+              ...updateFields,
+              id: z.number().describe("The ID of the work item to update."),
+              format: z.enum(["Html", "Markdown"]).optional().describe("The format of the field value. Only to be used for large text fields. e.g., 'Html', 'Markdown'. Optional, defaults to 'Html'."),
+            })
+            .strict()
         )
+        .min(1)
         .describe("An array of updates to apply to work items. Each update should include the operation (op), work item ID (id), field path (path), and new value (value)."),
     },
     async ({ updates }, extra) => {
       try {
-        // Extract unique IDs from the updates array
-        const uniqueIds = Array.from(new Set(updates.map((update) => update.id)));
-
-        const body = uniqueIds.map((id) => {
-          const workItemUpdates = updates.filter((update) => update.id === id);
-          const operations = workItemUpdates.map(({ op, path, value, format }) => ({
-            op: op,
-            path: path,
-            value: encodeFormattedValue(value, format),
-          }));
-
-          // Add format operations for Markdown fields
-          workItemUpdates.forEach(({ path, value, format }) => {
-            if (format === "Markdown" && value && value.length > 50) {
-              operations.push({
-                op: "Add",
-                path: `/multilineFieldsFormat${path.replace("/fields", "")}`,
-                value: "Markdown",
-              });
-            }
-          });
-
-          return {
+        const snapshots = await companySnapshots(extra, updates);
+        const uniqueIds = [...new Set(updates.map(({ id }) => id))];
+        const unchanged: number[] = [];
+        const body = [];
+        for (const id of uniqueIds) {
+          const operations = fieldPatches(
+            updates.filter((update) => update.id === id),
+            snapshots.get(id)
+          );
+          if (!operations.length) {
+            unchanged.push(id);
+            continue;
+          }
+          body.push({
             method: "PATCH",
             uri: `/_apis/wit/workitems/${id}?api-version=${batchApiVersion}`,
             headers: {
               "Content-Type": "application/json-patch+json",
             },
             body: operations,
-          };
-        });
+          });
+        }
+        if (!body.length) return { content: [{ type: "text", text: JSON.stringify({ unchanged }) }] };
 
         const result = await requestAdoJson<unknown>(extra, `/_apis/wit/$batch`, {
           method: "PATCH",
@@ -1134,7 +1162,7 @@ function configureWorkItemTools(server: McpServer, tokenProvider: TokenProvider,
         });
 
         return {
-          content: [{ type: "text", text: JSON.stringify(result, null, 2) }],
+          content: [{ type: "text", text: JSON.stringify(unchanged.length ? { unchanged, submitted: uniqueIds.filter((id) => !unchanged.includes(id)), result } : result, null, 2) }],
         };
       } catch (error) {
         const errorMessage = error instanceof Error ? error.message : "Unknown error occurred";

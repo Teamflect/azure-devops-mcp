@@ -501,24 +501,46 @@ Retrieve list of work items by IDs in batch.
 
 ### mcp_ado_wit_create_work_item
 
-Create a new work item in a specified project and work item type.
-
-- **Required**: `project`, `workItemType`, `fields`
-- **Optional**: None
+Supply `workItemType` and `fields`. Use field reference names, for example `{"name":"Custom.Domain","value":"D3"}`. To link companies on creation, use `{"name":"Custom.HubspotCompanies","value":{"set":[{"id":"123","name":"Example Ltd"}]}}`.
 
 ### mcp_ado_wit_update_work_item
 
-Update a work item by ID with specified fields.
+Use `wit_get_work_item_type` with `planningFieldsOnly: true` for the Planning section or `customFieldsOnly: true` for all custom fields. Both return the reference names, requirements and picklist options for the target type. Azure DevOps enforces its field rules. Send strings, numbers and booleans in their original types. To clear a field, use `"op": "remove"` and omit `value`.
 
-- **Required**: `id`, `updates`
-- **Optional**: None
+Use the exact Planning label or its reference name in get, search, create and update calls. For example, `{"path":"/fields/Tier","value":"T4 Silent"}` edits the Product Marketing field. Read results use the Azure DevOps reference names.
+
+| Planning label | Azure DevOps reference           | Example value            |
+| -------------- | -------------------------------- | ------------------------ |
+| Domain         | `Custom.Domain`                  | `"D2"`                   |
+| Related Module | `Custom.RelatedModule`           | `"Goals/OKRs"`           |
+| Tshirt         | `Custom.Tshirt`                  | `"L (21)"`               |
+| QA Effort      | `Custom.QAEffort`                | `"M (8,13)"`             |
+| Priority       | `Microsoft.VSTS.Common.Priority` | `1`                      |
+| Release date   | `Custom.Releasedate`             | `"2026-12-25T00:00:00Z"` |
+| Tier           | `Custom.Productmarketing`        | `"T4 Silent"`            |
+
+This example sets two fields and links one company while preserving other companies. The company and IDs are illustrative.
+
+```json
+{
+  "id": 42,
+  "updates": [
+    { "path": "/fields/Custom.Domain", "value": "D3" },
+    { "path": "/fields/Custom.RelatedModule", "value": "Admin Center" },
+    { "path": "/fields/Custom.HubspotCompanies", "value": { "add": [{ "id": "123", "name": "Example Ltd" }] } }
+  ]
+}
+```
+
+For `Custom.HubspotCompanies`, look up the exact company name and record ID in HubSpot first. Ask for clarification if several records match. The DevOps MCP only writes the work item. It does not query or change HubSpot.
+
+- Use `{"removeIds":["123"]}` as the value to unlink specific IDs. Combine `add` and `removeIds` in one value to change several links.
+- Use `{"set":[{"id":"456","name":"Example Two"}]}` only to replace the entire selection. Use `"op":"remove"` without a value only to clear every company.
+- The MCP stores the extension's `Name [ID]; Other name [ID]` format and checks the work item revision before saving. If the revision changes, re-read the item before retrying. If an existing selection cannot be parsed, inspect it in DevOps before replacing it.
 
 ### mcp_ado_wit_update_work_items_batch
 
-Update work items in batch.
-
-- **Required**: `updates`
-- **Optional**: None
+Supply `updates` in the same format as `wit_update_work_item`, with an `id` on each entry. Group company changes into one entry per work item. Inspect each result for individual errors. When a company selection is already current, the response identifies skipped work items in `unchanged`.
 
 ### mcp_ado_wit_add_child_work_items
 
@@ -578,10 +600,7 @@ Retrieve list of revisions for a work item by ID.
 
 ### mcp_ado_wit_get_work_item_type
 
-Get a specific work item type.
-
-- **Required**: `project`, `workItemType`
-- **Optional**: None
+Supply `workItemType` to retrieve the full type definition. Use `{"workItemType":"User Story","planningFieldsOnly":true}` for available Planning fields in form order, including standard Priority. Use `{"workItemType":"Bug","customFieldsOnly":true}` to list just the `Custom.*` fields with their allowed values and requirements.
 
 ### mcp_ado_wit_my_work_items
 
