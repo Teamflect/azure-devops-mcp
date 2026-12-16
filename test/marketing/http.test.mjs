@@ -6,6 +6,8 @@ import worker from "../../dist/worker.js";
 const url = "https://mcp.example.com/marketing/mcp";
 const env = { MARKETING_MCP_PUBLIC_URL: url };
 const dates = { from: "2026-11-10", to: "2026-11-16" };
+const week = { from: "2026-12-07", to: "2026-12-13" };
+const month = { from: "2026-11-14", to: "2026-12-13" };
 const reserved = ["/mcp", "/todo/mcp", "/canny/mcp", "/knowledge/mcp"];
 
 function oauth(member = true) {
@@ -55,18 +57,40 @@ function client(binding) {
   return { send, call };
 }
 
-test("discovery maps the current catalogue to read-only tools, preserving future entries without arbitrary RPC access", async () => {
+// MCP name, binding method, optional parameter and inclusive upper bound.
+const newReports = [
+  ["get_patterns", "getPatterns", "limit", 50],
+  ["get_goal_map", "getGoalMap"],
+  ["get_site_speed", "getSiteSpeed", "limit", 20],
+  ["get_ad_clicks", "getAdClicks", "limit", 30],
+  ["get_companies", "getCompanies", "limit", 50],
+  ["get_engagement", "getEngagement", "limit", 20],
+  ["get_clicks", "getClicks", "limit", 20],
+  ["get_ai_traffic", "getAiTraffic", "limit", 20],
+  ["get_existing_customers", "getExistingCustomers"],
+  ["get_data_quality", "getDataQuality"],
+  ["get_link_previews", "getLinkPreviews", "limit", 20],
+  ["get_google_organic", "getGoogleOrganic", "limit", 15],
+  ["get_weekly_intelligence", "getWeeklyIntelligence", "weeks", 4],
+  ["get_utm_detail", "getUtmDetail", "limit", 50],
+  ["get_rep_bookings", "getRepBookings"],
+  ["get_cross_site", "getCrossSite"],
+];
+
+test("discovery maps the current catalogue to read-only tools, preserving the dictionary and future entries", async () => {
   const catalogue = {
-    tools: [{ name: "getReport" }, { name: "getSearchTerms" }, { name: "futureRead", what: "A new report" }],
+    tools: [{ name: "getReport" }, { name: "getSearchTerms" }, ...newReports.map(([, name]) => ({ name })), { name: "futureRead", what: "A new report" }],
+    dictionary: { howToRead: ["Check included"], entities: { session: "Sample definition" }, neverAdd: ["sessions and events"] },
     funnels: [{ id: "newFlow", available: true }],
     dimensions: { devices: ["sample"] },
     freshness: { rollups: "daily" },
   };
   const { send, call } = client({ describeData: async () => catalogue });
   const { instructions } = await send("initialize", { protocolVersion: "2025-03-26", capabilities: {}, clientInfo: { name: "test", version: "1" } });
-  for (const phrase of ["marketing_describe_data first", "missingDays", "warnings", "no minimum cohort size", "Never join", "270 days", "90"]) assert.ok(instructions.includes(phrase));
+  for (const phrase of ["marketing_describe_data first", "dictionary", "bookedDemoSessionsWithoutSalesRepOnly", "missingDays", "warnings", "no minimum cohort size", "Never join", "270 days", "90"])
+    assert.ok(instructions.includes(phrase));
   const { tools } = await send("tools/list");
-  assert.equal(tools.length, 23);
+  assert.equal(tools.length, 39);
   for (const tool of tools) {
     assert.equal(tool.annotations.readOnlyHint, true);
     assert.equal(tool.annotations.destructiveHint, false);
@@ -82,10 +106,71 @@ test("discovery maps the current catalogue to read-only tools, preserving future
     tools: [
       { name: "getReport", mcpTools: ["marketing_get_traffic", "marketing_get_pages", "marketing_get_events"] },
       { name: "getSearchTerms", mcpTools: ["marketing_get_search_terms"] },
+      ...newReports.map(([tool, name]) => ({ name, mcpTools: ["marketing_" + tool] })),
       { name: "futureRead", what: "A new report", mcpTools: [] },
     ],
   });
   assert.ok(!tools.some(({ name }) => name === "marketing_future_read"));
+});
+
+test("new reports use the binding's exact signatures, defaults and option limits", async () => {
+  for (const [tool, method, option, max] of newReports) {
+    const calls = [];
+    const { call } = client({
+      [method]: async (...args) => {
+        calls.push(args);
+        return { tool: method, complete: true };
+      },
+    });
+    const range = [month.from, month.to];
+    assert.deepEqual(JSON.parse((await call(tool, month)).content[0].text), { tool: method, complete: true });
+    assert.deepEqual(calls[0], option ? [{}, ...range] : range, method);
+    assert.equal((await call(tool, { ...month, options: { unexpected: 1 } })).isError, true, method);
+    if (option) {
+      for (const value of [1, max]) {
+        const options = { [option]: value };
+        assert.ok(!(await call(tool, { ...month, options })).isError, method);
+        assert.deepEqual(calls.at(-1), [options, ...range], method);
+      }
+      for (const value of [0, max + 1, 1.5, "1"]) {
+        assert.equal((await call(tool, { ...month, options: { [option]: value } })).isError, true, method);
+      }
+    }
+    assert.equal(calls.length, option ? 3 : 1, method);
+  }
+});
+
+test("demo breakdowns, customer filters, ROI and dashboard booking fields survive the MCP round trip", async () => {
+  const traffic = { bookedDemoSessions: 9, bookedOnSalesRepPagesOnly: 3, bookedDemoSessionsWithoutSalesRepOnly: 6, included: "Fixture sessions" };
+  const { call } = client({
+    getBreakdown: async (...args) => ({ args, keyEventMeans: "demo sessions" }),
+    getSessionBreakdown: async (...args) => ({ args, keyEventMeans: "demo sessions" }),
+    analyzeVisitors: async (...args) => ({ args }),
+    getFunnel: async (...args) => ({ args, unit: "sessions" }),
+    getReport: async (report) => (report === "traffic" ? traffic : {}),
+  });
+  const read = async (tool, input = {}) => JSON.parse((await call(tool, { ...week, ...input })).content[0].text);
+  const range = [week.from, week.to];
+  const filter = { includeSuspect: true };
+  const options = { keyGroup: "demo", compare: true };
+  const rollup = { keyGroup: "demo", includeSuspect: true };
+  assert.deepEqual(await read("get_breakdown", { by: "channel", filter, options }), { args: ["channel", filter, ...range, options], keyEventMeans: "demo sessions" });
+  assert.deepEqual(await read("get_session_breakdown", { by: "channel", options: rollup }), { args: ["channel", rollup, ...range], keyEventMeans: "demo sessions" });
+  assert.deepEqual(await read("analyze_visitors", { filter: { onlyExistingCustomers: true } }), { args: [{ onlyExistingCustomers: true }, ...range] });
+  assert.deepEqual(await read("get_funnel", { funnel: "roi" }), { args: ["roi", ...range], unit: "sessions" });
+  assert.deepEqual(await read("get_traffic"), traffic);
+});
+
+test("missing link preview configuration stays distinct from empty results", async () => {
+  const message = "Marketing Insights data unavailable: not-configured";
+  const { call } = client({
+    getLinkPreviews: async () => {
+      throw new Error(message);
+    },
+  });
+  const reply = await call("get_link_previews", week);
+  assert.equal(reply.isError, true);
+  assert.equal(JSON.parse(reply.content[0].text).error, message);
 });
 
 test("drop-offs, US calendar sessions and repeat visitors without conversion use distinct binding methods and units", async () => {
@@ -179,6 +264,10 @@ test("strict schemas reject unknown keys, invalid types, list lengths, character
     ["analyze_visitors", { ...dates, filter: { converted: "false" } }],
     ["analyze_visitors", { ...dates, filter: { minActiveDays: 91 } }],
     ["analyze_visitors", { ...dates, filter: { stage: 4 } }],
+    ["analyze_visitors", { ...dates, filter: { onlyExistingCustomers: true, excludeExistingCustomers: true } }],
+    ["analyze_visitors", { ...dates, filter: { onlyExistingCustomers: "true" } }],
+    ["get_breakdown", { ...dates, by: "channel", options: { keyGroup: "booking" } }],
+    ["get_session_breakdown", { ...dates, by: "channel", options: { keyGroup: "all" } }],
     ["get_breakdown", { ...dates, by: "device", options: { events: Array(6).fill("click") } }],
     ["get_breakdown", { ...dates, by: "device", filter: { unknown: true } }],
     ["get_page_stats", { ...dates, kind: "other" }],
